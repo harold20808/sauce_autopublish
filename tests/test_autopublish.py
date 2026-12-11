@@ -1,0 +1,722 @@
+"""Pruebas unitarias y de integración (con mocks) para Sauce Autopublish."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import types
+import unittest
+from datetime import date
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+
+def _install_dependency_stubs() -> None:
+    """Inyecta stubs mínimos si requests o google-api no están instalados en el entorno local."""
+    if "requests" not in sys.modules:
+        req_mod = types.ModuleType("requests")
+
+        class RequestException(Exception):
+            pass
+
+        class Session:
+            def request(self, *args, **kwargs):
+                raise NotImplementedError
+
+            def post(self, *args, **kwargs):
+                raise NotImplementedError
+
+            def put(self, *args, **kwargs):
+                raise NotImplementedError
+
+            def get(self, *args, **kwargs):
+                raise NotImplementedError
+
+        req_mod.RequestException = RequestException
+        req_mod.Session = Session
+        req_mod.Response = object
+        sys.modules["requests"] = req_mod
+
+    if "google.oauth2.service_account" not in sys.modules:
+        google_mod = sys.modules.setdefault("google", types.ModuleType("google"))
+        oauth2_mod = types.ModuleType("google.oauth2")
+        sa_mod = types.ModuleType("google.oauth2.service_account")
+
+        class Credentials:
+            @classmethod
+            def from_service_account_info(cls, info, scopes=None):
+                return {"info": info, "scopes": scopes}
+
+            @classmethod
+            def from_service_account_file(cls, filename, scopes=None):
+                return {"filename": filename, "scopes": scopes}
+
+        sa_mod.Credentials = Credentials
+        oauth2_mod.service_account = sa_mod
+        google_mod.oauth2 = oauth2_mod
+        sys.modules["google.oauth2"] = oauth2_mod
+        sys.modules["google.oauth2.service_account"] = sa_mod
+
+    if "googleapiclient.discovery" not in sys.modules:
+        gapi_mod = sys.modules.setdefault("googleapiclient", types.ModuleType("googleapiclient"))
+        disc_mod = types.ModuleType("googleapiclient.discovery")
+        http_mod = types.ModuleType("googleapiclient.http")
+
+        def build(*args, **kwargs):
+            return MagicMock()
+
+        class MediaIoBaseDownload:
+            def __init__(self, fd, request, chunksize=None):
+                self.fd = fd
+                self.request = request
+
+            def next_chunk(self):
+                self.fd.write(b"fake-mp4-bytes")
+                return None, True
+
+        disc_mod.build = build
+        http_mod.MediaIoBaseDownload = MediaIoBaseDownload
+        gapi_mod.discovery = disc_mod
+        gapi_mod.http = http_mod
+        sys.modules["googleapiclient.discovery"] = disc_mod
+        sys.modules["googleapiclient.http"] = http_mod
+
+
+_install_dependency_stubs()
+
+import main  # noqa: E402
+from src.drive_sheets import (  # noqa: E402
+    DEFAULT_SHEET_TITLE,
+    SHEET_HEADERS,
+    DriveSheetsManager,
+    DriveVideoFile,
+    build_caption,
+    col_idx_to_letter,
+    get_month_folder_name,
+    get_peru_date,
+    is_pending,
+    matches_target_date,
+    merge_publication_urls,
+    normalize_date_str,
+    parse_video_filename,
+    parse_video_subfolder_name,
+    subfolder_matches_month,
+    update_error_notes,
+)
+from src.meta_publisher import MetaPublisher, PublishResult  # noqa: E402
+from src.notifier import TelegramNotifier, VideoExecutionReport  # noqa: E402
+from src.tiktok_publisher import (  # noqa: E402
+    TikTokPublisher,
+    calculate_tiktok_chunks,
+)
+
+
+class FakeResponse:
+    """Respuesta HTTP mínima simulada para pruebas unitarias."""
+
+    def __init__(self, status_code: int = 200, json_data=None, text: str = ""):
+        self.status_code = status_code
+        self._json_data = json_data
+        self.text = text if text else (json.dumps(json_data) if json_data is not None else "")
+
+    def json(self):
+        if self._json_data is None:
+            raise ValueError("No JSON")
+        return self._json_data
+
+
+class TestDriveSheetsHelpers(unittest.TestCase):
+    def test_month_names_and_peru_date(self):
+        d = get_peru_date("2026-12-08")
+        self.assertEqual(d, date(2026, 12, 8))
+        self.assertEqual(get_month_folder_name(d), "DICIEMBRE")
+        self.assertEqual(get_month_folder_name(date(2026, 1, 15)), "ENERO")
+
+    def test_parse_video_filename_formats(self):
+        self.assertEqual(
+            parse_video_filename("RELOJ - 8 DIC.mp4"),
+            ("RELOJ", 8, "DIC"),
+        )
+        self.assertEqual(
+            parse_video_filename("EL REFUGIO - PARTE 1 - 08 dic.MP4"),
+            ("EL REFUGIO - PARTE 1", 8, "DIC"),
+        )
+        self.assertEqual(
+            parse_video_filename("CALMA - 21 SET.mp4"),
+            ("CALMA", 21, "SEP"),
+        )
+        self.assertIsNone(parse_video_filename("RELOJ - 8 DIC.mov"))
+        self.assertIsNone(parse_video_filename("video_sin_fecha.mp4"))
+        self.assertIsNone(parse_video_filename("RELOJ - 99 DIC.mp4"))
+
+    def test_matches_target_date(self):
+        self.assertTrue(matches_target_date("RELOJ - 8 DIC.mp4", date(2026, 12, 8)))
+        self.assertTrue(matches_target_date("reloj - 08 dic.mp4", date(2026, 12, 8)))
+        self.assertFalse(matches_target_date("RELOJ - 9 DIC.mp4", date(2026, 12, 8)))
+
+    def test_parse_video_subfolder_and_month_match(self):
+        self.assertEqual(
+            parse_video_subfolder_name("- RELOJ - 8 DIC"),
+            ("RELOJ", 8, "DIC"),
+        )
+        self.assertEqual(
+            parse_video_subfolder_name("- TEMA - PARTE 2 - 10 dic"),
+            ("TEMA - PARTE 2", 10, "DIC"),
+        )
+        self.assertEqual(
+            parse_video_subfolder_name("- CALMA - 15 SET"),
+            ("CALMA", 15, "SEP"),
+        )
+        self.assertTrue(subfolder_matches_month("- RELOJ - 8 DIC", date(2026, 12, 10)))
+        self.assertTrue(subfolder_matches_month("ALGO DIC", date(2026, 12, 10)))
+        self.assertFalse(subfolder_matches_month("- PASADO - 5 NOV", date(2026, 12, 10)))
+
+    def test_is_pending_and_caption(self):
+        self.assertTrue(is_pending("Pendiente"))
+        self.assertTrue(is_pending("  pendiente "))
+        self.assertFalse(is_pending("Publicado"))
+        self.assertFalse(is_pending(""))
+        self.assertFalse(is_pending(None))
+
+        self.assertEqual(
+            build_caption("Texto principal", "#sauce #poesia"),
+            "Texto principal\n\n#sauce #poesia",
+        )
+        self.assertEqual(build_caption("", "", fallback_title="RELOJ"), "RELOJ")
+
+    def test_date_normalization_and_helpers(self):
+        self.assertEqual(normalize_date_str("2026-12-08"), date(2026, 12, 8))
+        self.assertEqual(normalize_date_str("08/12/2026"), date(2026, 12, 8))
+        self.assertEqual(normalize_date_str("8 DIC", reference_year=2026), date(2026, 12, 8))
+        self.assertEqual(col_idx_to_letter(0), "A")
+        self.assertEqual(col_idx_to_letter(11), "L")
+        self.assertEqual(col_idx_to_letter(26), "AA")
+
+        merged = merge_publication_urls("IG: https://ig.test/1", "FB", "https://fb.test/2")
+        self.assertIn("IG: https://ig.test/1", merged)
+        self.assertIn("FB: https://fb.test/2", merged)
+        merged2 = merge_publication_urls(merged, "IG", "https://ig.test/nuevo")
+        self.assertNotIn("https://ig.test/1", merged2)
+        self.assertIn("IG: https://ig.test/nuevo", merged2)
+
+        notes = update_error_notes("", "FB", "Token expirado", timestamp_str="2026-12-08 18:00")
+        self.assertIn("[FB] (2026-12-08 18:00) Token expirado", notes)
+        notes_cleared = update_error_notes(notes, "FB", None, timestamp_str="2026-12-08 18:05")
+        self.assertEqual(notes_cleared, "")
+
+
+class TestDriveSheetsManager(unittest.TestCase):
+    def _build_manager(
+        self,
+        *,
+        sauce_sheet_id: str | None = None,
+        sauce_videos_folder_id: str | None = None,
+    ):
+        drive = MagicMock()
+        sheets = MagicMock()
+        mgr = DriveSheetsManager(
+            lyra_root_folder_id="lyra-root-id",
+            credentials_json='{"type": "service_account"}',
+            sauce_sheet_id=sauce_sheet_id,
+            sauce_videos_folder_id=sauce_videos_folder_id,
+            drive_service=drive,
+            sheets_service=sheets,
+        )
+        return mgr, drive, sheets
+
+    def test_get_or_create_uses_explicit_sauce_sheet_id(self):
+        mgr, drive, sheets = self._build_manager(
+            sauce_sheet_id="https://docs.google.com/spreadsheets/d/sheet-explicit-123/edit?gid=0#gid=0"
+        )
+        sheets.spreadsheets().get().execute.return_value = {
+            "sheets": [{"properties": {"sheetId": 0, "title": "Hoja 1"}}]
+        }
+        sheets.spreadsheets().values().get().execute.return_value = {"values": [SHEET_HEADERS]}
+
+        ctx = mgr.get_or_create_control_sheet("sauce-folder-id")
+        self.assertEqual(ctx.spreadsheet_id, "sheet-explicit-123")
+        self.assertEqual(ctx.tab_name, "Hoja 1")
+        self.assertFalse(ctx.created_now)
+        drive.files().list.assert_not_called()
+        drive.files().create.assert_not_called()
+
+    def test_get_or_create_finds_existing_sheet_in_sauce(self):
+        mgr, drive, sheets = self._build_manager(sauce_sheet_id=None)
+        drive.files().list().execute.return_value = {
+            "files": [{"id": "existing-sheet-99", "name": "Control_Publicaciones_Sauce"}]
+        }
+        sheets.spreadsheets().get().execute.return_value = {
+            "sheets": [{"properties": {"sheetId": 0, "title": "Programacion"}}]
+        }
+        sheets.spreadsheets().values().get().execute.return_value = {"values": [SHEET_HEADERS]}
+
+        ctx = mgr.get_or_create_control_sheet("sauce-folder-id")
+        self.assertEqual(ctx.spreadsheet_id, "existing-sheet-99")
+        self.assertEqual(ctx.tab_name, "Programacion")
+        self.assertFalse(ctx.created_now)
+        drive.files().create.assert_not_called()
+
+    def test_get_or_create_auto_creates_sheet_with_exact_headers(self):
+        mgr, drive, sheets = self._build_manager(sauce_sheet_id=None)
+        drive.files().list().execute.return_value = {"files": []}
+        drive.files().create().execute.return_value = {
+            "id": "new-sheet-01",
+            "name": DEFAULT_SHEET_TITLE,
+        }
+        sheets.spreadsheets().get().execute.return_value = {
+            "sheets": [{"properties": {"sheetId": 0, "title": "Sheet1"}}]
+        }
+
+        ctx = mgr.get_or_create_control_sheet("sauce-folder-id")
+        self.assertEqual(ctx.spreadsheet_id, "new-sheet-01")
+        self.assertTrue(ctx.created_now)
+        self.assertEqual(ctx.headers, SHEET_HEADERS)
+
+        create_call = drive.files().create.call_args.kwargs["body"]
+        self.assertEqual(create_call["parents"], ["sauce-folder-id"])
+        update_call = sheets.spreadsheets().values().update.call_args.kwargs
+        self.assertEqual(update_call["body"]["values"], [SHEET_HEADERS])
+
+    def test_find_videos_for_date_filters_month_and_day(self):
+        mgr, drive, _ = self._build_manager(
+            sauce_videos_folder_id="https://drive.google.com/drive/u/1/folders/10mLCIhtAcfpjot9Ncz38Gldtzr-3HBK9"
+        )
+        drive.files().list().execute.side_effect = [
+            {
+                "files": [
+                    {"id": "sub-1", "name": "- RELOJ - 8 DIC"},
+                    {"id": "sub-2", "name": "- LUZ - 10 DIC"},
+                    {"id": "sub-3", "name": "- PASADO - 5 NOV"},
+                ]
+            },
+            {
+                "files": [
+                    {"id": "v1", "name": "final.mp4", "size": "12345"},
+                    {"id": "v-txt", "name": "guion.txt", "size": "10"},
+                ]
+            },
+            {
+                "files": [
+                    {"id": "v2", "name": "LUZ_render.MP4", "size": "999"},
+                ]
+            },
+        ]
+
+        videos = mgr.find_videos_for_date(date(2026, 12, 10))
+        self.assertEqual(len(videos), 2)
+        self.assertEqual(videos[0].file_id, "v1")
+        self.assertEqual(videos[0].title, "RELOJ")
+        self.assertEqual(videos[0].day, 8)
+        self.assertEqual(videos[0].subfolder_name, "- RELOJ - 8 DIC")
+        self.assertEqual(videos[1].file_id, "v2")
+        self.assertEqual(videos[1].title, "LUZ")
+        self.assertEqual(videos[1].day, 10)
+        self.assertEqual(videos[1].subfolder_name, "- LUZ - 10 DIC")
+        first_query = drive.files().list.call_args_list[1].kwargs["q"]
+        self.assertIn("10mLCIhtAcfpjot9Ncz38Gldtzr-3HBK9", first_query)
+
+    def test_find_videos_fallback_to_sauce_folder_without_months(self):
+        mgr, drive, _ = self._build_manager(sauce_videos_folder_id=None)
+        drive.files().list().execute.side_effect = [
+            {"files": [{"id": "sauce-1", "name": "Sauce"}]},
+            {"files": [{"id": "sub-1", "name": "- RELOJ - 10 DIC"}]},
+            {"files": [{"id": "v1", "name": "video_final.mp4", "size": "12345"}]},
+        ]
+        videos = mgr.find_videos_for_date(date(2026, 12, 10))
+        self.assertEqual(len(videos), 1)
+        self.assertEqual(videos[0].file_id, "v1")
+        self.assertEqual(videos[0].subfolder_name, "- RELOJ - 10 DIC")
+
+
+class TestMetaPublisher(unittest.TestCase):
+    def test_publish_instagram_reel_flow(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            video_path = Path(tmp) / "RELOJ - 8 DIC.mp4"
+            video_path.write_bytes(b"0123456789")
+
+            session = MagicMock()
+            session.request.side_effect = [
+                FakeResponse(
+                    200,
+                    {
+                        "id": "ig-container-1",
+                        "uri": "https://rupload.facebook.com/ig-api-upload/v22.0/ig-container-1",
+                    },
+                ),
+                FakeResponse(200, {"status_code": "IN_PROGRESS"}),
+                FakeResponse(200, {"status_code": "FINISHED"}),
+                FakeResponse(200, {"id": "ig-media-777"}),
+                FakeResponse(200, {"permalink": "https://www.instagram.com/reel/ABC/"}),
+            ]
+            session.post.return_value = FakeResponse(200, {"success": True})
+
+            pub = MetaPublisher(
+                ig_user_id="17841400000000",
+                fb_page_id="999999",
+                ig_access_token="ig-tok",
+                fb_page_access_token="fb-tok",
+                poll_interval=1,
+                session=session,
+            )
+            with patch("src.meta_publisher.time.sleep", return_value=None):
+                res = pub.publish_instagram_reel(video_path, "Hola mundo #sauce")
+
+            self.assertTrue(res.success)
+            self.assertEqual(res.url, "https://www.instagram.com/reel/ABC/")
+            rupload_call = session.post.call_args
+            self.assertEqual(
+                rupload_call.args[0],
+                "https://rupload.facebook.com/ig-api-upload/v22.0/ig-container-1",
+            )
+            self.assertEqual(rupload_call.kwargs["headers"]["Authorization"], "OAuth ig-tok")
+            self.assertEqual(rupload_call.kwargs["headers"]["offset"], "0")
+            self.assertEqual(rupload_call.kwargs["headers"]["file_size"], "10")
+
+    def test_publish_facebook_reel_flow(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            video_path = Path(tmp) / "RELOJ - 8 DIC.mp4"
+            video_path.write_bytes(b"abcdefghij")
+
+            session = MagicMock()
+            session.request.side_effect = [
+                FakeResponse(
+                    200,
+                    {
+                        "video_id": "fb-vid-55",
+                        "upload_url": "https://rupload.facebook.com/video-upload/fb-vid-55",
+                    },
+                ),
+                FakeResponse(200, {"success": True}),
+                FakeResponse(200, {"permalink_url": "/reel/fb-vid-55/"}),
+            ]
+            session.post.return_value = FakeResponse(200, {"success": True})
+
+            pub = MetaPublisher(
+                ig_user_id="178",
+                fb_page_id="999999",
+                ig_access_token="ig-tok",
+                fb_page_access_token="fb-tok",
+                session=session,
+            )
+            res = pub.publish_facebook_reel(video_path, "Desc FB #sauce")
+            self.assertTrue(res.success)
+            self.assertEqual(res.url, "https://www.facebook.com/reel/fb-vid-55/")
+
+            finish_call = session.request.call_args_list[1]
+            self.assertEqual(finish_call.kwargs["data"]["upload_phase"], "finish")
+            self.assertEqual(finish_call.kwargs["data"]["video_state"], "PUBLISHED")
+
+
+class TestTikTokPublisher(unittest.TestCase):
+    def test_calculate_tiktok_chunks_floor_rule(self):
+        # < 64 MB -> 1 solo chunk del tamaño exacto
+        self.assertEqual(calculate_tiktok_chunks(3_000_000), (3_000_000, 1))
+        self.assertEqual(calculate_tiktok_chunks(64 * 1024 * 1024), (64 * 1024 * 1024, 1))
+
+        # 65 MB -> chunk de 10 MB, 65 // 10 = 6 chunks (último absorbe 15 MB)
+        size_65mb = 65 * 1024 * 1024
+        chunk_size, total_chunks = calculate_tiktok_chunks(size_65mb)
+        self.assertEqual(chunk_size, 10 * 1024 * 1024)
+        self.assertEqual(total_chunks, 6)
+
+    def test_publish_tiktok_self_only_and_refresh_on_401(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            video_path = Path(tmp) / "RELOJ - 8 DIC.mp4"
+            video_path.write_bytes(b"123456789012345")  # 15 bytes
+
+            session = MagicMock()
+            session.post.side_effect = [
+                # 1. init falla con 401 -> dispara refresh
+                FakeResponse(
+                    401,
+                    {"error": {"code": "access_token_invalid", "message": "expired"}},
+                ),
+                # 2. refresh token ok con rotación
+                FakeResponse(
+                    200,
+                    {"access_token": "new-tt-token", "refresh_token": "new-rft"},
+                ),
+                # 3. init reintentado ok
+                FakeResponse(
+                    200,
+                    {
+                        "error": {"code": "ok"},
+                        "data": {
+                            "publish_id": "pub_123",
+                            "upload_url": "https://open-upload.tiktokapis.com/video/?id=1",
+                        },
+                    },
+                ),
+                # 4. status fetch
+                FakeResponse(
+                    200,
+                    {
+                        "error": {"code": "ok"},
+                        "data": {"status": "PUBLISH_COMPLETE"},
+                    },
+                ),
+            ]
+            session.put.return_value = FakeResponse(201, text="")
+
+            pub = TikTokPublisher(
+                access_token="old-tt-token",
+                privacy_level="SELF_ONLY",
+                client_key="ck",
+                client_secret="cs",
+                refresh_token="old-rft",
+                poll_interval=1,
+                session=session,
+            )
+            res = pub.publish_video(video_path, "RELOJ #sauce")
+
+            self.assertTrue(res.success)
+            self.assertEqual(res.media_id, "pub_123")
+            self.assertIn("SELF_ONLY", res.note or "")
+            self.assertIn("rotó", res.note or "")
+
+            put_headers = session.put.call_args.kwargs["headers"]
+            self.assertEqual(put_headers["Content-Range"], "bytes 0-14/15")
+            self.assertEqual(put_headers["Content-Type"], "video/mp4")
+
+
+class TestNotifierAndIntegration(unittest.TestCase):
+    def test_telegram_notifier_formats_html_safely(self):
+        session = MagicMock()
+        session.post.return_value = FakeResponse(200, {"ok": True})
+        notifier = TelegramNotifier("bot-tok", "12345", session=session)
+
+        msg = notifier.format_execution_summary(
+            target_date=date(2026, 12, 8),
+            month_folder="DICIEMBRE",
+            video_reports=[
+                VideoExecutionReport(
+                    title="RELOJ <Prueba>",
+                    filename="RELOJ - 8 DIC.mp4",
+                    results=[
+                        PublishResult("Instagram", True, url="https://instagram.com/reel/1"),
+                        PublishResult("Facebook", False, error="Fallo <API>"),
+                        PublishResult("TikTok", True, skipped=True, note="Estado: Publicado"),
+                    ],
+                )
+            ],
+        )
+        self.assertIn("RELOJ &lt;Prueba&gt;", msg)
+        self.assertIn("Fallo &lt;API&gt;", msg)
+        self.assertTrue(notifier.send_message(msg))
+
+    def test_run_autopublish_idempotent_retry_on_partial_failure(self):
+        """Si FB falla en el primer intento, IG y TikTok quedan Publicado y el 2do intento solo corre FB."""
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_sheet_rows = [
+                [
+                    "Fecha_Programada",
+                    "Titulo",
+                    "Archivo_MP4",
+                    "Copy_Descripcion",
+                    "Hashtags",
+                    "Tema_Pilar",
+                    "Tipo_Gancho",
+                    "Estado_IG",
+                    "Estado_FB",
+                    "Estado_TikTok",
+                    "URL_Publicacion",
+                    "Notas_Error",
+                ],
+                [
+                    "2026-12-08",
+                    "RELOJ",
+                    "RELOJ - 8 DIC.mp4",
+                    "El tiempo pasa",
+                    "#elrefugiodelsauce",
+                    "Reflexión",
+                    "Pregunta",
+                    "Pendiente",
+                    "Pendiente",
+                    "Pendiente",
+                    "",
+                    "",
+                ],
+            ]
+
+            class FakeDriveSheetsManager:
+                def __init__(self, *args, **kwargs):
+                    from src.drive_sheets import ControlSheetContext, SheetRow
+
+                    self.sauce_sheet_id = "sheet-1"
+                    self.sauce_videos_folder_id = "videos-folder-1"
+                    self.ctx = ControlSheetContext("sheet-1", "Hoja 1", list(SHEET_HEADERS))
+                    self.row = SheetRow(
+                        row_number=2,
+                        values=dict(zip(fake_sheet_rows[0], fake_sheet_rows[1])),
+                    )
+
+                def get_sauce_folder_id(self):
+                    return "sauce-id"
+
+                def get_videos_folder_id(self, sauce_folder_id=None):
+                    return self.sauce_videos_folder_id
+
+                def get_folder_display_name(self, folder_id):
+                    return "Sauce"
+
+                def get_or_create_control_sheet(self, sauce_folder_id=None):
+                    return self.ctx
+
+                def read_sheet_rows(self, ctx):
+                    return [self.row]
+
+                def find_videos_for_date(self, target_date, sauce_folder_id=None):
+                    return [
+                        DriveVideoFile(
+                            file_id="drive-vid-1",
+                            name="RELOJ - 8 DIC.mp4",
+                            title="RELOJ",
+                            day=8,
+                            month_short="DIC",
+                        )
+                    ]
+
+                def find_matching_row(self, rows, video, target_date, total_videos_today=1):
+                    return self.row
+
+                def download_video(self, file_id, destination_path):
+                    p = Path(destination_path)
+                    p.write_bytes(b"mp4-content")
+                    return p
+
+                def update_row_fields(self, ctx, row, updates):
+                    row.values.update(updates)
+
+            fake_mgr = FakeDriveSheetsManager()
+
+            meta_mock = MagicMock()
+            meta_mock.publish_instagram_reel.return_value = PublishResult(
+                "Instagram", True, url="https://instagram.com/reel/ok"
+            )
+            meta_mock.publish_facebook_reel.side_effect = [
+                PublishResult("Facebook", False, error="Timeout FB"),
+                PublishResult("Facebook", True, url="https://facebook.com/reel/ok"),
+            ]
+
+            tiktok_mock = MagicMock()
+            tiktok_mock.publish_video.return_value = PublishResult(
+                "TikTok", True, url="tiktok_publish_id:tt1 (SELF_ONLY)", note="SELF_ONLY"
+            )
+
+            sent_messages = []
+
+            def fake_send(self, target_date, video_reports, **kwargs):
+                sent_messages.append((video_reports, kwargs))
+                return True
+
+            env_vars = {
+                "LYRA_ROOT_FOLDER_ID": "lyra-id",
+                "GOOGLE_CREDENTIALS_JSON": "{}",
+                "TARGET_DATE": "2026-12-08",
+                "TELEGRAM_BOT_TOKEN": "tg-tok",
+                "TELEGRAM_CHAT_ID": "tg-chat",
+                "DRY_RUN": "false",
+            }
+
+            with patch.dict(os.environ, env_vars, clear=False), patch(
+                "main.DriveSheetsManager", return_value=fake_mgr
+            ), patch(
+                "main._build_publishers", return_value=(meta_mock, tiktok_mock)
+            ), patch.object(
+                TelegramNotifier, "send_execution_summary", autospec=True, side_effect=fake_send
+            ):
+                # Ejecución 1: IG OK, FB falla, TikTok OK -> retorna 1
+                rc1 = main.run_autopublish()
+                self.assertEqual(rc1, 1)
+                self.assertEqual(fake_mgr.row.values["Estado_IG"], "Publicado")
+                self.assertEqual(fake_mgr.row.values["Estado_FB"], "Pendiente")
+                self.assertEqual(fake_mgr.row.values["Estado_TikTok"], "Publicado")
+                self.assertIn("Timeout FB", fake_mgr.row.values["Notas_Error"])
+
+                # Ejecución 2: Solo debe reintentar FB, sin duplicar IG ni TikTok -> retorna 0
+                rc2 = main.run_autopublish()
+                self.assertEqual(rc2, 0)
+                self.assertEqual(fake_mgr.row.values["Estado_FB"], "Publicado")
+                self.assertEqual(meta_mock.publish_instagram_reel.call_count, 1)
+                self.assertEqual(meta_mock.publish_facebook_reel.call_count, 2)
+                self.assertEqual(tiktok_mock.publish_video.call_count, 1)
+                self.assertEqual(len(sent_messages), 2)
+
+
+class TestAuthTikTok(unittest.TestCase):
+    def test_pkce_code_challenge_and_authorize_url(self):
+        import auth_tiktok
+
+        # Vector RFC 7636 Apéndice B
+        verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+        expected_challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        self.assertEqual(auth_tiktok.compute_code_challenge(verifier), expected_challenge)
+
+        url, state, generated_verifier = auth_tiktok.build_authorize_url(
+            "ck_test_123",
+            state="st_abc",
+            code_verifier=verifier,
+        )
+        self.assertIn("https://www.tiktok.com/v2/auth/authorize/", url)
+        self.assertIn("client_key=ck_test_123", url)
+        self.assertIn("redirect_uri=https%3A%2F%2Flocalhost%3A8000%2Fcallback", url)
+        self.assertIn("scope=user.info.basic%2Cvideo.upload%2Cvideo.publish", url)
+        self.assertIn(f"code_challenge={expected_challenge}", url)
+        self.assertIn("code_challenge_method=S256", url)
+        self.assertEqual(state, "st_abc")
+        self.assertEqual(generated_verifier, verifier)
+
+        code = auth_tiktok.extract_code_from_input(
+            "https://localhost:8000/callback?code=act_code%2A123&scopes=user.info.basic&state=st_abc"
+        )
+        self.assertEqual(code, "act_code*123")
+
+        with self.assertRaises(ValueError):
+            auth_tiktok.extract_code_from_input(
+                "https://localhost:8000/callback?error=access_denied&error_description=User+cancelled"
+            )
+
+    def test_exchange_code_sends_code_verifier(self):
+        import auth_tiktok
+
+        session = MagicMock()
+        session.post.return_value = FakeResponse(
+            200,
+            {"access_token": "act.123", "refresh_token": "rft.456", "expires_in": 86400},
+        )
+        res = auth_tiktok.exchange_code_for_tokens(
+            client_key="ck",
+            client_secret="cs",
+            code="auth_code_1",
+            code_verifier="verifier_xyz_123",
+            session=session,
+        )
+        self.assertEqual(res["access_token"], "act.123")
+        sent_data = session.post.call_args.kwargs["data"]
+        self.assertEqual(sent_data["code_verifier"], "verifier_xyz_123")
+        self.assertEqual(sent_data["grant_type"], "authorization_code")
+
+    def test_update_env_vars_preserves_existing_keys(self):
+        import auth_tiktok
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text(
+                "LYRA_ROOT_FOLDER_ID=lyra123\nTIKTOK_ACCESS_TOKEN=old\n",
+                encoding="utf-8",
+            )
+            auth_tiktok.update_env_vars(
+                env_file,
+                {"TIKTOK_ACCESS_TOKEN": "new_acc", "TIKTOK_REFRESH_TOKEN": "new_ref"},
+            )
+            content = env_file.read_text(encoding="utf-8")
+            self.assertIn("LYRA_ROOT_FOLDER_ID=lyra123", content)
+            self.assertIn("TIKTOK_ACCESS_TOKEN=new_acc", content)
+            self.assertIn("TIKTOK_REFRESH_TOKEN=new_ref", content)
+            self.assertNotIn("TIKTOK_ACCESS_TOKEN=old", content)
+
+
+if __name__ == "__main__":
+    unittest.main()

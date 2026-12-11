@@ -1,0 +1,88 @@
+name: El Refugio del Sauce - Autopublish
+
+on:
+  schedule:
+    # 18:00 hora Perú (UTC-5) = 23:00 UTC todos los días
+    - cron: "0 23 * * *"
+
+  workflow_dispatch:
+    inputs:
+      target_date:
+        description: "Fecha objetivo opcional (YYYY-MM-DD). Vacío = hoy en Perú (America/Lima)"
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "Modo simulación (true = valida Drive/Sheet sin publicar ni modificar estados)"
+        required: false
+        default: false
+        type: boolean
+      tiktok_privacy_level:
+        description: "Privacidad de TikTok para esta ejecución manual"
+        required: false
+        default: "SELF_ONLY"
+        type: choice
+        options:
+          - SELF_ONLY
+          - PUBLIC_TO_EVERYONE
+          - MUTUAL_FOLLOW_FRIENDS
+          - FOLLOWER_OF_CREATOR
+
+concurrency:
+  group: sauce-autopublish
+  cancel-in-progress: false
+
+jobs:
+  autopublish:
+    name: Publicar Reels y TikTok (18:00 Perú)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Instalar dependencias
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Ejecutar publicación automática
+        env:
+          # Google Drive & Sheets
+          LYRA_ROOT_FOLDER_ID: ${{ secrets.LYRA_ROOT_FOLDER_ID }}
+          GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
+          SAUCE_SHEET_ID: ${{ secrets.SAUCE_SHEET_ID }}
+          SAUCE_VIDEOS_FOLDER_ID: ${{ secrets.SAUCE_VIDEOS_FOLDER_ID }}
+
+          # Meta Graph API (Instagram Reels & Facebook Reels)
+          META_ACCESS_TOKEN: ${{ secrets.META_ACCESS_TOKEN }}
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          FB_PAGE_ACCESS_TOKEN: ${{ secrets.FB_PAGE_ACCESS_TOKEN }}
+          META_API_VERSION: ${{ vars.META_API_VERSION || 'v22.0' }}
+
+          # TikTok Content Posting API v2
+          TIKTOK_ACCESS_TOKEN: ${{ secrets.TIKTOK_ACCESS_TOKEN }}
+          TIKTOK_PRIVACY_LEVEL: ${{ inputs.tiktok_privacy_level || secrets.TIKTOK_PRIVACY_LEVEL || 'SELF_ONLY' }}
+          TIKTOK_CLIENT_KEY: ${{ secrets.TIKTOK_CLIENT_KEY }}
+          TIKTOK_CLIENT_SECRET: ${{ secrets.TIKTOK_CLIENT_SECRET }}
+          TIKTOK_REFRESH_TOKEN: ${{ secrets.TIKTOK_REFRESH_TOKEN }}
+
+          # Telegram
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_NOTIFY_ON_EMPTY: ${{ vars.TELEGRAM_NOTIFY_ON_EMPTY || 'true' }}
+
+          # Control de ejecución
+          TARGET_DATE: ${{ inputs.target_date || '' }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+          AUTO_REGISTER_MISSING_ROWS: ${{ vars.AUTO_REGISTER_MISSING_ROWS || 'false' }}
+        run: python main.py

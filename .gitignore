@@ -1,0 +1,34 @@
+# Credenciales y entorno local
+.env
+.env.*
+!.env.example
+credentials.json
+*service_account*.json
+*secret*.json
+*.pem
+*.key
+.tiktok_pkce_state.json
+
+# Videos y archivos temporales
+*.mp4
+*.mov
+*.mkv
+tmp/
+temp/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Logs y sistema operativo
+logs/
+*.log
+.DS_Store
+Thumbs.db

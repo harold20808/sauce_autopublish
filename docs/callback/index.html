@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Callback OAuth — El Refugio del Sauce</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body {
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      max-width: 680px;
+      margin: 4rem auto;
+      padding: 0 1.25rem;
+      line-height: 1.6;
+    }
+    .card {
+      border: 1px solid rgba(128, 128, 128, 0.3);
+      border-radius: 12px;
+      padding: 1.75rem;
+    }
+    .url-box {
+      margin-top: 1rem;
+      padding: 0.85rem;
+      border-radius: 8px;
+      background: rgba(128, 128, 128, 0.12);
+      word-break: break-all;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.9rem;
+    }
+    button {
+      margin-top: 1rem;
+      padding: 0.6rem 1.1rem;
+      border: 0;
+      border-radius: 8px;
+      background: #2e7d32;
+      color: #fff;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .status {
+      margin-left: 0.75rem;
+      font-size: 0.9rem;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>Autorización completada, copia la URL de la barra superior</h1>
+    <p>
+      Pega la URL completa en tu terminal (o en la conversación con Antigravity)
+      para completar el canje del token.
+    </p>
+    <div id="full-url" class="url-box"></div>
+    <button id="copy-btn" type="button">Copiar URL completa</button>
+    <span id="copy-status" class="status"></span>
+  </main>
+
+  <script>
+    (function () {
+      var urlEl = document.getElementById("full-url");
+      var btn = document.getElementById("copy-btn");
+      var status = document.getElementById("copy-status");
+      var currentUrl = window.location.href;
+      urlEl.textContent = currentUrl;
+
+      btn.addEventListener("click", function () {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(currentUrl).then(function () {
+            status.textContent = "URL copiada.";
+          }, function () {
+            status.textContent = "Copia la URL desde la barra superior.";
+          });
+        } else {
+          status.textContent = "Copia la URL desde la barra superior.";
+        }
+      });
+    })();
+  </script>
+</body>
+</html>
