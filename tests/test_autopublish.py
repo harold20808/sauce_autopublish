@@ -96,6 +96,7 @@ from src.drive_sheets import (  # noqa: E402
     col_idx_to_letter,
     get_month_folder_name,
     get_peru_date,
+    is_month_folder_name,
     is_pending,
     matches_target_date,
     merge_publication_urls,
@@ -205,6 +206,42 @@ class TestDriveSheetsHelpers(unittest.TestCase):
         self.assertIn("[FB] (2026-12-08 18:00) Token expirado", notes)
         notes_cleared = update_error_notes(notes, "FB", None, timestamp_str="2026-12-08 18:05")
         self.assertEqual(notes_cleared, "")
+
+    def test_is_month_folder_name_and_flexible_filenames(self):
+        dec_date = date(2026, 12, 11)
+        self.assertTrue(is_month_folder_name("DICIEMBRE", dec_date))
+        self.assertTrue(is_month_folder_name("diciembre", dec_date))
+        self.assertTrue(is_month_folder_name("DICIEMBRE 2026", dec_date))
+        self.assertFalse(is_month_folder_name("ENERO", dec_date))
+        self.assertTrue(is_month_folder_name("ENERO", date(2026, 1, 5)))
+        self.assertTrue(is_month_folder_name("SETIEMBRE", date(2026, 9, 15)))
+        self.assertTrue(subfolder_matches_month("DICIEMBRE", dec_date))
+
+        self.assertEqual(
+            parse_video_filename("TRÁFICO - RELOJ - 11 DIC.mp4"),
+            ("TRÁFICO - RELOJ", 11, "DIC"),
+        )
+        self.assertEqual(
+            parse_video_filename("video_11_dic_final.mp4"),
+            ("video final", 11, "DIC"),
+        )
+        self.assertEqual(
+            parse_video_filename("11 Diciembre reloj.mp4"),
+            ("reloj", 11, "DIC"),
+        )
+        self.assertEqual(
+            parse_video_filename("2026-12-11_reel.mp4"),
+            ("reel", 11, "DIC"),
+        )
+        self.assertEqual(
+            parse_video_filename("11-12-2026_clip.mp4"),
+            ("clip", 11, "DIC"),
+        )
+        self.assertTrue(matches_target_date("TRÁFICO - RELOJ - 11 DIC.mp4", dec_date))
+        self.assertTrue(matches_target_date("video_11_dic_final.mp4", dec_date))
+        self.assertTrue(matches_target_date("11 Diciembre reloj.mp4", dec_date))
+        self.assertTrue(matches_target_date("2026-12-11_reel.mp4", dec_date))
+        self.assertTrue(matches_target_date("11-12-2026_clip.mp4", dec_date))
 
 
 class TestDriveSheetsManager(unittest.TestCase):
@@ -328,6 +365,136 @@ class TestDriveSheetsManager(unittest.TestCase):
         self.assertEqual(len(videos), 1)
         self.assertEqual(videos[0].file_id, "v1")
         self.assertEqual(videos[0].subfolder_name, "- RELOJ - 10 DIC")
+
+    def test_find_videos_supports_full_month_folder_and_loose_mp4s(self):
+        from src.drive_sheets import FOLDER_MIME_TYPE
+
+        mgr, drive, _ = self._build_manager(sauce_videos_folder_id="videos-root")
+        drive.files().list().execute.side_effect = [
+            # Hijos directos de videos-root: archivo suelto, DICIEMBRE y NOVIEMBRE
+            {
+                "files": [
+                    {
+                        "id": "v-loose",
+                        "name": "suelto_sin_patron.mp4",
+                        "mimeType": "video/mp4",
+                        "size": "100",
+                    },
+                    {
+                        "id": "folder-dic",
+                        "name": "DICIEMBRE",
+                        "mimeType": FOLDER_MIME_TYPE,
+                    },
+                    {
+                        "id": "folder-nov",
+                        "name": "NOVIEMBRE",
+                        "mimeType": FOLDER_MIME_TYPE,
+                    },
+                ]
+            },
+            # Hijos de DICIEMBRE: 2 .mp4 y 1 subcarpeta anidada
+            {
+                "files": [
+                    {
+                        "id": "v-trafico",
+                        "name": "TRÁFICO - RELOJ - 11 DIC.mp4",
+                        "mimeType": "video/mp4",
+                        "size": "200",
+                    },
+                    {
+                        "id": "v-arb",
+                        "name": "mi_video_cualquiera.mp4",
+                        "mimeType": "video/mp4",
+                        "size": "300",
+                    },
+                    {
+                        "id": "sub-nested",
+                        "name": "- EXTRA - 11 DIC",
+                        "mimeType": FOLDER_MIME_TYPE,
+                    },
+                ]
+            },
+            # Hijos de subcarpeta anidada "- EXTRA - 11 DIC"
+            {
+                "files": [
+                    {
+                        "id": "v-nested",
+                        "name": "render.mp4",
+                        "mimeType": "video/mp4",
+                        "size": "400",
+                    }
+                ]
+            },
+        ]
+
+        videos = mgr.find_videos_for_date(date(2026, 12, 11))
+        self.assertEqual(len(videos), 4)
+        self.assertEqual(
+            [v.file_id for v in videos],
+            ["v-loose", "v-trafico", "v-arb", "v-nested"],
+        )
+        self.assertIsNone(videos[0].subfolder_name)
+        self.assertEqual(videos[1].subfolder_name, "DICIEMBRE")
+        self.assertEqual(videos[1].day, 11)
+        self.assertEqual(videos[1].month_short, "DIC")
+        self.assertEqual(videos[2].title, "mi_video_cualquiera")
+        self.assertIsNone(videos[2].day)
+        self.assertEqual(videos[3].subfolder_name, "- EXTRA - 11 DIC")
+        self.assertEqual(videos[3].title, "EXTRA")
+        # 1 llamada de setup del mock + 3 listados reales (root, DICIEMBRE, - EXTRA - 11 DIC); nunca NOVIEMBRE
+        self.assertEqual(drive.files().list.call_count, 4)
+
+    def test_find_matching_row_accent_insensitive_and_arbitrary_filename(self):
+        from src.drive_sheets import SheetRow
+
+        mgr, _, _ = self._build_manager()
+        target = date(2026, 12, 11)
+
+        row_no_accents = SheetRow(
+            row_number=2,
+            values={"Fecha_Programada": "2026-12-11", "Archivo_MP4": "TRAFICO - RELOJ - 11 DIC.mp4"},
+        )
+        vid_accented = DriveVideoFile(
+            file_id="v1",
+            name="TRÁFICO - RELOJ - 11 DIC.mp4",
+            title="TRÁFICO - RELOJ",
+            day=11,
+            month_short="DIC",
+            subfolder_name="DICIEMBRE",
+        )
+        self.assertIs(mgr.find_matching_row([row_no_accents], vid_accented, target), row_no_accents)
+
+        row_with_folder = SheetRow(
+            row_number=3,
+            values={
+                "Fecha_Programada": "2026-12-11",
+                "Archivo_MP4": "DICIEMBRE/TRÁFICO - RELOJ - 11 DIC.mp4",
+            },
+        )
+        self.assertIs(mgr.find_matching_row([row_with_folder], vid_accented, target), row_with_folder)
+
+        row_arb = SheetRow(
+            row_number=4,
+            values={"Fecha_Programada": "2026-12-11", "Archivo_MP4": "clip_sin_fecha.mp4"},
+        )
+        vid_arb = DriveVideoFile(
+            file_id="v2",
+            name="clip_sin_fecha.mp4",
+            title="clip_sin_fecha",
+            day=None,
+            month_short="DIC",
+            subfolder_name="DICIEMBRE",
+        )
+        self.assertIs(mgr.find_matching_row([row_arb], vid_arb, target, total_videos_today=2), row_arb)
+
+        row_empty_archivo = SheetRow(
+            row_number=5,
+            values={"Fecha_Programada": "2026-12-11", "Titulo": "Otro", "Archivo_MP4": ""},
+        )
+        self.assertIs(
+            mgr.find_matching_row([row_empty_archivo], vid_accented, target, total_videos_today=3),
+            row_empty_archivo,
+        )
 
 
 class TestMetaPublisher(unittest.TestCase):
@@ -814,6 +981,141 @@ class TestNotifierAndIntegration(unittest.TestCase):
             fb_mock.assert_not_called()
             self.assertEqual(tt_mock.call_count, 1)
             self.assertEqual(fake_mgr.row.values["Notas_Error"], "")
+
+    def test_run_autopublish_publishes_diciembre_and_arbitrary_mp4_for_target_date(self):
+        """Publica un .mp4 dentro de DICIEMBRE y un .mp4 arbitrario suelto si coinciden en Control_Sauce."""
+        from src.drive_sheets import ControlSheetContext, FOLDER_MIME_TYPE, SheetRow
+
+        target_str = "2026-12-11"
+        row_trafico = SheetRow(
+            row_number=2,
+            values={
+                "Fecha_Programada": target_str,
+                "Titulo": "RELOJ",
+                "Archivo_MP4": "TRÁFICO - RELOJ - 11 DIC.mp4",
+                "Copy_Descripcion": "Copy tráfico",
+                "Hashtags": "#sauce",
+                "Tema_Pilar": "Reflexión",
+                "Tipo_Gancho": "Gancho",
+                "Estado_IG": "Pendiente",
+                "Estado_FB": "Pendiente",
+                "Estado_TikTok": "Pendiente",
+                "URL_Publicacion": "",
+                "Notas_Error": "",
+            },
+        )
+        row_arb = SheetRow(
+            row_number=3,
+            values={
+                "Fecha_Programada": target_str,
+                "Titulo": "CLIP LIBRE",
+                "Archivo_MP4": "clip_arbitrario.mp4",
+                "Copy_Descripcion": "Copy libre",
+                "Hashtags": "#sauce",
+                "Tema_Pilar": "Reflexión",
+                "Tipo_Gancho": "Gancho",
+                "Estado_IG": "Pendiente",
+                "Estado_FB": "Pendiente",
+                "Estado_TikTok": "Pendiente",
+                "URL_Publicacion": "",
+                "Notas_Error": "",
+            },
+        )
+
+        drive = MagicMock()
+        drive.files().get().execute.return_value = {"name": "Videos"}
+        drive.files().list().execute.side_effect = [
+            {
+                "files": [
+                    {
+                        "id": "folder-dic",
+                        "name": "DICIEMBRE",
+                        "mimeType": FOLDER_MIME_TYPE,
+                    },
+                    {
+                        "id": "v-arb",
+                        "name": "clip_arbitrario.mp4",
+                        "mimeType": "video/mp4",
+                        "size": "123",
+                    },
+                ]
+            },
+            {
+                "files": [
+                    {
+                        "id": "v-trafico",
+                        "name": "TRÁFICO - RELOJ - 11 DIC.mp4",
+                        "mimeType": "video/mp4",
+                        "size": "456",
+                    }
+                ]
+            },
+        ]
+
+        mgr = DriveSheetsManager(
+            lyra_root_folder_id="lyra-id",
+            credentials_json="{}",
+            sauce_sheet_id="sheet-1",
+            sauce_videos_folder_id="videos-root",
+            drive_service=drive,
+            sheets_service=MagicMock(),
+        )
+        ctx = ControlSheetContext("sheet-1", "Control_Sauce", list(SHEET_HEADERS))
+        sent_messages = []
+
+        def fake_send(self, target_date, video_reports, **kwargs):
+            sent_messages.append((video_reports, kwargs))
+            return True
+
+        env_vars = {
+            "LYRA_ROOT_FOLDER_ID": "lyra-id",
+            "GOOGLE_CREDENTIALS_JSON": "{}",
+            "SAUCE_SHEET_ID": "sheet-1",
+            "SAUCE_VIDEOS_FOLDER_ID": "videos-root",
+            "TARGET_DATE": target_str,
+            "TELEGRAM_BOT_TOKEN": "tg-tok",
+            "TELEGRAM_CHAT_ID": "tg-chat",
+            "META_ACCESS_TOKEN": "",
+            "IG_USER_ID": "",
+            "FB_PAGE_ID": "",
+            "IG_ACCESS_TOKEN": "",
+            "FB_PAGE_ACCESS_TOKEN": "",
+            "TIKTOK_ACCESS_TOKEN": "tt-tok",
+            "DRY_RUN": "false",
+        }
+
+        with patch.dict(os.environ, env_vars, clear=False), patch(
+            "main.DriveSheetsManager", return_value=mgr
+        ), patch.object(
+            mgr, "get_or_create_control_sheet", return_value=ctx
+        ), patch.object(
+            mgr, "read_sheet_rows", return_value=[row_trafico, row_arb]
+        ), patch.object(
+            mgr,
+            "download_video",
+            side_effect=lambda fid, dest: Path(dest).write_bytes(b"mp4-bytes") or Path(dest),
+        ), patch.object(
+            mgr,
+            "update_row_fields",
+            side_effect=lambda _ctx, r, updates: r.values.update(updates),
+        ), patch.object(
+            TikTokPublisher,
+            "publish_video",
+            return_value=PublishResult(
+                "TikTok", True, url="tiktok_publish_id:tt1 (SELF_ONLY)", note="SELF_ONLY"
+            ),
+        ) as tt_mock, patch.object(
+            TelegramNotifier, "send_execution_summary", autospec=True, side_effect=fake_send
+        ):
+            rc = main.run_autopublish()
+            self.assertEqual(rc, 0)
+            self.assertEqual(tt_mock.call_count, 2)
+            self.assertEqual(row_trafico.values["Estado_TikTok"], "Publicado")
+            self.assertEqual(row_arb.values["Estado_TikTok"], "Publicado")
+            self.assertEqual(row_trafico.values["Notas_Error"], "")
+            self.assertEqual(row_arb.values["Notas_Error"], "")
+            self.assertEqual(len(sent_messages), 1)
+            self.assertEqual(len(sent_messages[0][0]), 2)
 
 
 class TestAuthTikTok(unittest.TestCase):

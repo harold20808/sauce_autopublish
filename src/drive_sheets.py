@@ -76,6 +76,16 @@ MONTH_SHORT_TO_NUM: dict[str, int] = {
     "DIC": 12,
 }
 
+MONTH_TOKEN_TO_NUM: dict[str, int] = {
+    **MONTH_SHORT_TO_NUM,
+    **{name: num for num, name in MONTH_NAMES_ES.items()},
+    **{
+        alias: num
+        for num, aliases in MONTH_ALIASES_ES.items()
+        for alias in aliases
+    },
+}
+
 SHEET_HEADERS: list[str] = [
     "Fecha_Programada",
     "Titulo",
@@ -103,6 +113,12 @@ _MONTH_SUFFIX_RE = re.compile(
     r"(?:^|[\s\-_\d])([A-Za-zÁÉÍÓÚÑáéíóúñ]{3,4})\s*$",
     re.IGNORECASE,
 )
+_FLEXIBLE_DAY_MONTH_RE = re.compile(
+    r"(?<!\d)(\d{1,2})(?:[\s\-_]+(?:de[\s\-_]+)?|(?=[A-Za-z]))([A-Za-z]{3,10})(?![A-Za-z])",
+    re.IGNORECASE,
+)
+_ISO_DATE_RE = re.compile(r"(?<!\d)(20\d{2})[\-_](\d{1,2})[\-_](\d{1,2})(?!\d)")
+_DMY_DATE_RE = re.compile(r"(?<!\d)(\d{1,2})[\-_](\d{1,2})[\-_](20\d{2})(?!\d)")
 
 
 def _resolve_peru_tz() -> tzinfo:
@@ -184,23 +200,62 @@ def _strip_accents(value: str) -> str:
     return "".join(ch for ch in normalized if not unicodedata.combining(ch))
 
 
+def _clean_extracted_title(stem: str, start: int, end: int) -> str:
+    """Elimina el fragmento de fecha [start:end] del nombre base y limpia separadores."""
+    raw = f"{stem[:start]} {stem[end:]}"
+    cleaned = re.sub(r"[\s\-_]+", " ", raw).strip(" -_\t")
+    return cleaned or stem.strip()
+
+
 def parse_video_filename(filename: str) -> tuple[str, int, str] | None:
-    """Extrae (titulo, dia, mes_corto_normalizado) de '<TITULO> - <DIA> <MES_CORTO>.mp4'."""
-    match = _VIDEO_FILENAME_RE.match(filename or "")
-    if not match:
+    """Extrae (titulo, dia, mes_corto_normalizado) desde un nombre .mp4 con fecha."""
+    cleaned = (filename or "").strip()
+    if not cleaned.lower().endswith(".mp4"):
         return None
-    raw_title, raw_day, raw_month = match.groups()
-    title = raw_title.strip()
-    if not title:
+
+    match = _VIDEO_FILENAME_RE.match(cleaned)
+    if match:
+        raw_title, raw_day, raw_month = match.groups()
+        title = raw_title.strip()
+        if title:
+            day = int(raw_day)
+            if 1 <= day <= 31:
+                month_token = _strip_accents(raw_month).upper().strip()
+                month_num = MONTH_SHORT_TO_NUM.get(month_token)
+                if month_num is not None:
+                    return title, day, MONTH_SHORT_ES[month_num]
         return None
-    day = int(raw_day)
-    if not 1 <= day <= 31:
+
+    stem = Path(cleaned).stem.strip()
+    if not stem:
         return None
-    month_token = _strip_accents(raw_month).upper().strip()
-    month_num = MONTH_SHORT_TO_NUM.get(month_token)
-    if month_num is None:
-        return None
-    return title, day, MONTH_SHORT_ES[month_num]
+    stem_ascii = _strip_accents(stem)
+
+    for m in _FLEXIBLE_DAY_MONTH_RE.finditer(stem_ascii):
+        day = int(m.group(1))
+        month_token = m.group(2).upper().strip()
+        month_num = MONTH_TOKEN_TO_NUM.get(month_token)
+        if 1 <= day <= 31 and month_num is not None:
+            title = _clean_extracted_title(stem, m.start(), m.end())
+            return title, day, MONTH_SHORT_ES[month_num]
+
+    iso_match = _ISO_DATE_RE.search(stem_ascii)
+    if iso_match:
+        month = int(iso_match.group(2))
+        day = int(iso_match.group(3))
+        if 1 <= month <= 12 and 1 <= day <= 31:
+            title = _clean_extracted_title(stem, iso_match.start(), iso_match.end())
+            return title, day, MONTH_SHORT_ES[month]
+
+    dmy_match = _DMY_DATE_RE.search(stem_ascii)
+    if dmy_match:
+        day = int(dmy_match.group(1))
+        month = int(dmy_match.group(2))
+        if 1 <= month <= 12 and 1 <= day <= 31:
+            title = _clean_extracted_title(stem, dmy_match.start(), dmy_match.end())
+            return title, day, MONTH_SHORT_ES[month]
+
+    return None
 
 
 def matches_target_date(filename: str, target_date: date) -> bool:
@@ -231,8 +286,24 @@ def parse_video_subfolder_name(folder_name: str) -> tuple[str, int, str] | None:
     return title, day, MONTH_SHORT_ES[month_num]
 
 
+def is_month_folder_name(folder_name: str, target_date: date) -> bool:
+    """Devuelve True si la carpeta corresponde al nombre completo del mes objetivo (ej. DICIEMBRE)."""
+    norm = _strip_accents(folder_name or "").strip().upper()
+    if not norm:
+        return False
+    candidates = [MONTH_NAMES_ES[target_date.month]]
+    candidates.extend(MONTH_ALIASES_ES.get(target_date.month, []))
+    for month_name in candidates:
+        if norm == month_name or re.search(rf"(?<![A-Z]){re.escape(month_name)}(?![A-Z])", norm):
+            return True
+    return False
+
+
 def subfolder_matches_month(folder_name: str, target_date: date) -> bool:
-    """Devuelve True si la subcarpeta termina con la abreviatura de 3 letras del mes objetivo."""
+    """Devuelve True si la subcarpeta corresponde al mes objetivo (completo o abreviatura de 3 letras)."""
+    if is_month_folder_name(folder_name, target_date):
+        return True
+
     expected_month = MONTH_SHORT_ES[target_date.month]
     parsed = parse_video_subfolder_name(folder_name)
     if parsed is not None:
@@ -510,57 +581,114 @@ class DriveSheetsManager:
         target_date: date,
         sauce_folder_id: str | None = None,
     ) -> list[DriveVideoFile]:
-        """Escanea subcarpetas terminadas en <MES_3_LETRAS> y extrae los .mp4 de adentro."""
+        """Escanea carpetas mensuales (ej. DICIEMBRE), subcarpetas *DIC y .mp4 sueltos en videos_folder_id."""
         videos_folder_id = self.get_videos_folder_id(sauce_folder_id)
+        expected_month = MONTH_SHORT_ES[target_date.month]
 
-        subfolders = self._list_children(
-            videos_folder_id,
-            extra_query=f"mimeType = '{FOLDER_MIME_TYPE}'",
-            order_by="name",
-        )
+        def _is_folder(item: dict[str, Any]) -> bool:
+            mime = str(item.get("mimeType") or "").strip()
+            if mime:
+                return mime == FOLDER_MIME_TYPE
+            return not str(item.get("name", "")).strip().lower().endswith(".mp4")
+
+        def _build_video(
+            item: dict[str, Any],
+            *,
+            subfolder_name: str | None = None,
+            sub_parsed: tuple[str, int, str] | None = None,
+        ) -> DriveVideoFile:
+            file_name = str(item.get("name", "")).strip()
+            if sub_parsed is not None:
+                title, day, month_short = sub_parsed
+            else:
+                file_parsed = parse_video_filename(file_name)
+                if file_parsed is not None:
+                    title, day, month_short = file_parsed
+                else:
+                    title = Path(file_name).stem.strip()
+                    day = None
+                    month_short = expected_month
+
+            raw_size = item.get("size")
+            size_bytes = int(raw_size) if raw_size is not None else None
+            return DriveVideoFile(
+                file_id=str(item["id"]),
+                name=file_name,
+                title=title,
+                day=day,
+                month_short=month_short,
+                size_bytes=size_bytes,
+                mime_type=str(item.get("mimeType") or "video/mp4"),
+                subfolder_name=subfolder_name,
+            )
+
+        root_children = self._list_children(videos_folder_id, order_by="name")
+        loose_files = [item for item in root_children if not _is_folder(item)]
+        subfolders = [item for item in root_children if _is_folder(item)]
 
         matched: list[DriveVideoFile] = []
+        seen_ids: set[str] = set()
+
+        def _add_video(video: DriveVideoFile) -> None:
+            if video.file_id not in seen_ids:
+                seen_ids.add(video.file_id)
+                matched.append(video)
+
+        for item in loose_files:
+            file_name = str(item.get("name", "")).strip()
+            if not file_name.lower().endswith(".mp4"):
+                continue
+            _add_video(_build_video(item, subfolder_name=None))
+
         for folder in subfolders:
             folder_name = str(folder.get("name", "")).strip()
-            if not subfolder_matches_month(folder_name, target_date):
-                continue
+            if is_month_folder_name(folder_name, target_date):
+                month_children = self._list_children(str(folder["id"]), order_by="name")
+                for item in month_children:
+                    if not _is_folder(item):
+                        file_name = str(item.get("name", "")).strip()
+                        if file_name.lower().endswith(".mp4"):
+                            _add_video(_build_video(item, subfolder_name=folder_name))
+                        continue
 
-            sub_parsed = parse_video_subfolder_name(folder_name)
-            files = self._list_children(
-                str(folder["id"]),
-                extra_query=f"mimeType != '{FOLDER_MIME_TYPE}'",
-                order_by="name",
-            )
-            for item in files:
-                file_name = str(item.get("name", "")).strip()
-                if not file_name.lower().endswith(".mp4"):
-                    continue
-
-                if sub_parsed is not None:
-                    title, day, month_short = sub_parsed
-                else:
-                    file_parsed = parse_video_filename(file_name)
-                    if file_parsed is not None:
-                        title, day, month_short = file_parsed
-                    else:
-                        title = Path(file_name).stem
-                        day = None
-                        month_short = MONTH_SHORT_ES[target_date.month]
-
-                raw_size = item.get("size")
-                size_bytes = int(raw_size) if raw_size is not None else None
-                matched.append(
-                    DriveVideoFile(
-                        file_id=str(item["id"]),
-                        name=file_name,
-                        title=title,
-                        day=day,
-                        month_short=month_short,
-                        size_bytes=size_bytes,
-                        mime_type=str(item.get("mimeType") or "video/mp4"),
-                        subfolder_name=folder_name,
+                    nested_name = str(item.get("name", "")).strip()
+                    nested_parsed = parse_video_subfolder_name(nested_name)
+                    if nested_parsed is not None and nested_parsed[2] != expected_month:
+                        continue
+                    nested_files = self._list_children(
+                        str(item["id"]),
+                        extra_query=f"mimeType != '{FOLDER_MIME_TYPE}'",
+                        order_by="name",
                     )
+                    for nested_item in nested_files:
+                        file_name = str(nested_item.get("name", "")).strip()
+                        if file_name.lower().endswith(".mp4"):
+                            _add_video(
+                                _build_video(
+                                    nested_item,
+                                    subfolder_name=nested_name,
+                                    sub_parsed=nested_parsed,
+                                )
+                            )
+            elif subfolder_matches_month(folder_name, target_date):
+                sub_parsed = parse_video_subfolder_name(folder_name)
+                files = self._list_children(
+                    str(folder["id"]),
+                    extra_query=f"mimeType != '{FOLDER_MIME_TYPE}'",
+                    order_by="name",
                 )
+                for item in files:
+                    file_name = str(item.get("name", "")).strip()
+                    if not file_name.lower().endswith(".mp4"):
+                        continue
+                    _add_video(
+                        _build_video(
+                            item,
+                            subfolder_name=folder_name,
+                            sub_parsed=sub_parsed,
+                        )
+                    )
+
         return matched
 
     def download_video(self, file_id: str, destination_path: str | Path) -> Path:
@@ -772,29 +900,58 @@ class DriveSheetsManager:
         total_videos_today: int = 1,
     ) -> SheetRow | None:
         """Empareja un archivo .mp4 con su fila correspondiente en el Sheet."""
-        video_name_norm = video.name.strip().lower()
-        video_stem_norm = Path(video.name).stem.strip().lower()
+        video_name_norm = _strip_accents(video.name).strip().lower()
+        video_stem_norm = _strip_accents(Path(video.name).stem).strip().lower()
         video_title_norm = _strip_accents(video.title).strip().lower()
-        subfolder_norm = _strip_accents(video.subfolder_name or "").strip().lower()
+        is_generic_month_subfolder = bool(
+            video.subfolder_name and is_month_folder_name(video.subfolder_name, target_date)
+        )
+        subfolder_norm = (
+            ""
+            if is_generic_month_subfolder
+            else _strip_accents(video.subfolder_name or "").strip().lower()
+        )
 
-        # 1. Coincidencia exacta por Archivo_MP4 (con/sin .mp4 o nombre de subcarpeta)
+        # 1. Coincidencia exacta por Archivo_MP4 (sin tildes, con/sin ruta o .mp4, o subcarpeta)
+        archivo_matches: list[SheetRow] = []
         for row in rows:
-            archivo = row.get("Archivo_MP4").lower()
-            if not archivo:
+            archivo_norm = _strip_accents(row.get("Archivo_MP4")).strip().lower()
+            if not archivo_norm:
                 continue
+            archivo_basename_norm = Path(archivo_norm).name
+            archivo_stem_norm = Path(archivo_norm).stem
             if (
-                archivo == video_name_norm
-                or Path(archivo).stem.lower() == video_stem_norm
-                or (subfolder_norm and _strip_accents(archivo) == subfolder_norm)
+                archivo_norm == video_name_norm
+                or archivo_basename_norm == video_name_norm
+                or archivo_stem_norm == video_stem_norm
+                or (subfolder_norm and archivo_norm == subfolder_norm)
             ):
-                return row
+                archivo_matches.append(row)
+
+        if archivo_matches:
+            for row in archivo_matches:
+                row_date = normalize_date_str(
+                    row.get("Fecha_Programada"), reference_year=target_date.year
+                )
+                if row_date == target_date:
+                    return row
+            for row in archivo_matches:
+                row_date = normalize_date_str(
+                    row.get("Fecha_Programada"), reference_year=target_date.year
+                )
+                if row_date is None:
+                    return row
+            return archivo_matches[0]
 
         # 2. Coincidencia por Titulo (o subcarpeta) + Fecha_Programada (o fecha vacía)
         for row in rows:
-            row_title = _strip_accents(row.get("Titulo")).lower()
-            if not row_title or (
-                row_title != video_title_norm and row_title != subfolder_norm
-            ):
+            row_title = _strip_accents(row.get("Titulo")).strip().lower()
+            if not row_title:
+                continue
+            matches_title = row_title in {video_title_norm, video_stem_norm} or (
+                bool(subfolder_norm) and row_title == subfolder_norm
+            )
+            if not matches_title:
                 continue
             row_date = normalize_date_str(
                 row.get("Fecha_Programada"), reference_year=target_date.year
@@ -802,8 +959,11 @@ class DriveSheetsManager:
             if row_date is None or row_date == target_date:
                 return row
 
-        # 3. Respaldo si solo hay 1 video hoy y 1 fila sin Archivo_MP4 para esta fecha
-        if total_videos_today == 1:
+        # 3. Respaldo si hay una sola fila sin Archivo_MP4 para esta fecha
+        if total_videos_today == 1 or (
+            video.day == target_date.day
+            and video.month_short == MONTH_SHORT_ES[target_date.month]
+        ):
             date_candidates = [
                 row
                 for row in rows

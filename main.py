@@ -15,6 +15,7 @@ except ImportError:
     pass
 
 from src.drive_sheets import (
+    MONTH_NAMES_ES,
     MONTH_SHORT_ES,
     DriveSheetsManager,
     build_caption,
@@ -125,11 +126,12 @@ def run_autopublish() -> int:
         rows = drive_sheets.read_sheet_rows(sheet_ctx)
         videos = drive_sheets.find_videos_for_date(target_date, sauce_folder_id=videos_folder_id)
         month_abbr = MONTH_SHORT_ES[target_date.month]
+        month_name = MONTH_NAMES_ES[target_date.month]
 
         if not videos:
             print(
-                f"[Sauce] No se encontraron archivos .mp4 en subcarpetas terminadas en "
-                f"'{month_abbr}' dentro de {folder_label}."
+                f"[Sauce] No se encontraron archivos .mp4 en {folder_label} "
+                f"(carpeta '{month_name}', subcarpetas '*{month_abbr}' o raíz)."
             )
             if notify_on_empty and notifier.is_configured:
                 notifier.send_execution_summary(
@@ -142,8 +144,7 @@ def run_autopublish() -> int:
             return 0
 
         print(
-            f"[Sauce] Se encontraron {len(videos)} archivo(s) .mp4 en subcarpetas "
-            f"terminadas en '{month_abbr}' dentro de {folder_label}."
+            f"[Sauce] Se encontraron {len(videos)} archivo(s) .mp4 en {folder_label}."
         )
 
         meta_publisher, tiktok_publisher = _build_publishers()
@@ -196,7 +197,14 @@ def run_autopublish() -> int:
                     video_reports.append(report)
                     print(f"[Sauce] {display_path}: {msg} Omitido.")
                     continue
-                if row_date is None and video.day is not None and video.day != target_date.day:
+                if (
+                    row_date is None
+                    and video.day is not None
+                    and (
+                        video.day != target_date.day
+                        or (video.month_short and video.month_short != month_abbr)
+                    )
+                ):
                     msg = f"Subcarpeta programada para {video.day} {video.month_short}."
                     report.notes.append(msg)
                     video_reports.append(report)
