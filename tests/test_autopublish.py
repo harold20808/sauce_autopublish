@@ -480,6 +480,45 @@ class TestTikTokPublisher(unittest.TestCase):
             self.assertEqual(put_headers["Content-Range"], "bytes 0-14/15")
             self.assertEqual(put_headers["Content-Type"], "video/mp4")
 
+    def test_upload_tiktok_draft_inbox(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            video_path = Path(tmp) / "draft.mp4"
+            video_path.write_bytes(b"abcdefghij")
+
+            session = MagicMock()
+            session.post.side_effect = [
+                FakeResponse(
+                    200,
+                    {
+                        "error": {"code": "ok"},
+                        "data": {
+                            "publish_id": "v_pub_inbox~v2.999",
+                            "upload_url": "https://open-upload.tiktokapis.com/video/?id=inbox",
+                        },
+                    },
+                ),
+                FakeResponse(
+                    200,
+                    {
+                        "error": {"code": "ok"},
+                        "data": {"status": "SEND_TO_USER_INBOX"},
+                    },
+                ),
+            ]
+            session.put.return_value = FakeResponse(201, text="")
+
+            pub = TikTokPublisher(access_token="tt-tok", poll_interval=1, session=session)
+            res = pub.upload_video_draft(video_path)
+
+            self.assertTrue(res.success)
+            self.assertEqual(res.media_id, "v_pub_inbox~v2.999")
+            self.assertEqual(res.url, "tiktok_inbox:v_pub_inbox~v2.999")
+            self.assertIn("video.upload", res.note or "")
+
+            init_call = session.post.call_args_list[0]
+            self.assertTrue(init_call.args[0].endswith("/v2/post/publish/inbox/video/init/"))
+            self.assertNotIn("post_info", init_call.kwargs["json"])
+
 
 class TestNotifierAndIntegration(unittest.TestCase):
     def test_telegram_notifier_formats_html_safely(self):
@@ -644,6 +683,138 @@ class TestNotifierAndIntegration(unittest.TestCase):
                 self.assertEqual(tiktok_mock.publish_video.call_count, 1)
                 self.assertEqual(len(sent_messages), 2)
 
+    def test_run_autopublish_skips_meta_without_error_when_tokens_missing(self):
+        """Si faltan credenciales de Meta, IG y FB se omiten sin error y TikTok sí publica."""
+        from src.drive_sheets import ControlSheetContext, SheetRow
+
+        class FakeDriveSheetsManager:
+            def __init__(self, *args, **kwargs):
+                self.sauce_sheet_id = "sheet-1"
+                self.sauce_videos_folder_id = "videos-folder-1"
+                self.ctx = ControlSheetContext("sheet-1", "Hoja 1", list(SHEET_HEADERS))
+                self.download_count = 0
+                self.row = SheetRow(
+                    row_number=2,
+                    values={
+                        "Fecha_Programada": "2026-12-08",
+                        "Titulo": "RELOJ",
+                        "Archivo_MP4": "RELOJ - 8 DIC.mp4",
+                        "Copy_Descripcion": "El tiempo pasa",
+                        "Hashtags": "#elrefugiodelsauce",
+                        "Tema_Pilar": "Reflexión",
+                        "Tipo_Gancho": "Pregunta",
+                        "Estado_IG": "Pendiente",
+                        "Estado_FB": "Pendiente",
+                        "Estado_TikTok": "Pendiente",
+                        "URL_Publicacion": "",
+                        "Notas_Error": "",
+                    },
+                )
+
+            def get_sauce_folder_id(self):
+                return "sauce-id"
+
+            def get_videos_folder_id(self, sauce_folder_id=None):
+                return self.sauce_videos_folder_id
+
+            def get_folder_display_name(self, folder_id):
+                return "Sauce"
+
+            def get_or_create_control_sheet(self, sauce_folder_id=None):
+                return self.ctx
+
+            def read_sheet_rows(self, ctx):
+                return [self.row]
+
+            def find_videos_for_date(self, target_date, sauce_folder_id=None):
+                return [
+                    DriveVideoFile(
+                        file_id="drive-vid-1",
+                        name="RELOJ - 8 DIC.mp4",
+                        title="RELOJ",
+                        day=8,
+                        month_short="DIC",
+                    )
+                ]
+
+            def find_matching_row(self, rows, video, target_date, total_videos_today=1):
+                return self.row
+
+            def download_video(self, file_id, destination_path):
+                self.download_count += 1
+                p = Path(destination_path)
+                p.write_bytes(b"mp4-content")
+                return p
+
+            def update_row_fields(self, ctx, row, updates):
+                row.values.update(updates)
+
+        fake_mgr = FakeDriveSheetsManager()
+        sent_messages = []
+
+        def fake_send(self, target_date, video_reports, **kwargs):
+            sent_messages.append((video_reports, kwargs))
+            return True
+
+        env_vars = {
+            "LYRA_ROOT_FOLDER_ID": "lyra-id",
+            "GOOGLE_CREDENTIALS_JSON": "{}",
+            "TARGET_DATE": "2026-12-08",
+            "TELEGRAM_BOT_TOKEN": "tg-tok",
+            "TELEGRAM_CHAT_ID": "tg-chat",
+            "META_ACCESS_TOKEN": "",
+            "IG_USER_ID": "",
+            "FB_PAGE_ID": "",
+            "IG_ACCESS_TOKEN": "",
+            "FB_PAGE_ACCESS_TOKEN": "",
+            "TIKTOK_ACCESS_TOKEN": "tt-tok",
+            "DRY_RUN": "false",
+        }
+
+        with patch.dict(os.environ, env_vars, clear=False), patch(
+            "main.DriveSheetsManager", return_value=fake_mgr
+        ), patch.object(
+            MetaPublisher, "publish_instagram_reel"
+        ) as ig_mock, patch.object(
+            MetaPublisher, "publish_facebook_reel"
+        ) as fb_mock, patch.object(
+            TikTokPublisher,
+            "publish_video",
+            return_value=PublishResult(
+                "TikTok", True, url="tiktok_publish_id:tt1 (SELF_ONLY)", note="SELF_ONLY"
+            ),
+        ) as tt_mock, patch.object(
+            TelegramNotifier, "send_execution_summary", autospec=True, side_effect=fake_send
+        ):
+            # Ejecución 1: IG y FB se omiten sin error; TikTok se publica
+            rc1 = main.run_autopublish()
+            self.assertEqual(rc1, 0)
+            ig_mock.assert_not_called()
+            fb_mock.assert_not_called()
+            self.assertEqual(tt_mock.call_count, 1)
+            self.assertEqual(fake_mgr.download_count, 1)
+            self.assertEqual(fake_mgr.row.values["Estado_IG"], "Pendiente")
+            self.assertEqual(fake_mgr.row.values["Estado_FB"], "Pendiente")
+            self.assertEqual(fake_mgr.row.values["Estado_TikTok"], "Publicado")
+            self.assertEqual(fake_mgr.row.values["Notas_Error"], "")
+
+            results_by_platform = {r.platform: r for r in sent_messages[0][0][0].results}
+            self.assertTrue(results_by_platform["Instagram"].success)
+            self.assertTrue(results_by_platform["Instagram"].skipped)
+            self.assertIn("Meta", results_by_platform["Instagram"].note or "")
+            self.assertTrue(results_by_platform["Facebook"].success)
+            self.assertTrue(results_by_platform["Facebook"].skipped)
+            self.assertIn("Meta", results_by_platform["Facebook"].note or "")
+
+            # Ejecución 2: Solo quedan IG y FB sin credenciales -> ni siquiera descarga el video
+            rc2 = main.run_autopublish()
+            self.assertEqual(rc2, 0)
+            self.assertEqual(fake_mgr.download_count, 1)
+            ig_mock.assert_not_called()
+            fb_mock.assert_not_called()
+            self.assertEqual(tt_mock.call_count, 1)
+            self.assertEqual(fake_mgr.row.values["Notas_Error"], "")
+
 
 class TestAuthTikTok(unittest.TestCase):
     def test_pkce_code_challenge_and_authorize_url(self):
@@ -661,7 +832,10 @@ class TestAuthTikTok(unittest.TestCase):
         )
         self.assertIn("https://www.tiktok.com/v2/auth/authorize/", url)
         self.assertIn("client_key=ck_test_123", url)
-        self.assertIn("redirect_uri=https%3A%2F%2Flocalhost%3A8000%2Fcallback", url)
+        self.assertIn(
+            "redirect_uri=https%3A%2F%2Fharold20808.github.io%2Fsauce_autopublish%2Fcallback%2F",
+            url,
+        )
         self.assertIn("scope=user.info.basic%2Cvideo.upload%2Cvideo.publish", url)
         self.assertIn(f"code_challenge={expected_challenge}", url)
         self.assertIn("code_challenge_method=S256", url)

@@ -8,6 +8,7 @@ credentials.json
 *.pem
 *.key
 .tiktok_pkce_state.json
+abrir.html
 
 # Videos y archivos temporales
 *.mp4

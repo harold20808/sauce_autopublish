@@ -188,32 +188,45 @@ class TikTokPublisher:
         return payload if isinstance(payload, dict) else {}
 
     def _init_video_upload(
-        self, title: str, video_size: int, chunk_size: int, total_chunks: int
+        self,
+        title: str,
+        video_size: int,
+        chunk_size: int,
+        total_chunks: int,
+        *,
+        draft_inbox: bool = False,
     ) -> tuple[str, str]:
-        body = {
-            "post_info": {
-                "title": (title or "")[:2200],
-                "privacy_level": self.privacy_level,
-                "disable_duet": False,
-                "disable_comment": False,
-                "disable_stitch": False,
-            },
-            "source_info": {
-                "source": "FILE_UPLOAD",
-                "video_size": video_size,
-                "chunk_size": chunk_size,
-                "total_chunk_count": total_chunks,
-            },
+        source_info = {
+            "source": "FILE_UPLOAD",
+            "video_size": video_size,
+            "chunk_size": chunk_size,
+            "total_chunk_count": total_chunks,
         }
+        if draft_inbox:
+            endpoint = "/v2/post/publish/inbox/video/init/"
+            body: dict[str, Any] = {"source_info": source_info}
+        else:
+            endpoint = "/v2/post/publish/video/init/"
+            body = {
+                "post_info": {
+                    "title": (title or "")[:2200],
+                    "privacy_level": self.privacy_level,
+                    "disable_duet": False,
+                    "disable_comment": False,
+                    "disable_stitch": False,
+                },
+                "source_info": source_info,
+            }
+
         try:
-            payload = self._post_json("/v2/post/publish/video/init/", body)
+            payload = self._post_json(endpoint, body)
         except TikTokPublishError as exc:
             is_auth_err = exc.status_code == 401 or (
                 exc.code in {"access_token_invalid", "invalid_token", "token_expired"}
             )
             if is_auth_err and self._can_refresh():
                 self.refresh_access_token()
-                payload = self._post_json("/v2/post/publish/video/init/", body)
+                payload = self._post_json(endpoint, body)
             else:
                 raise
 
@@ -290,8 +303,14 @@ class TikTokPublisher:
                 )
             time.sleep(self.poll_interval)
 
-    def publish_video(self, video_path: Path, title: str) -> PublishResult:
-        """Sube y publica un video MP4 en TikTok usando FILE_UPLOAD por chunks."""
+    def publish_video(
+        self,
+        video_path: Path,
+        title: str = "",
+        *,
+        draft_inbox: bool = False,
+    ) -> PublishResult:
+        """Sube un video MP4 a TikTok (publicación directa o borrador Inbox vía video.upload)."""
         self._refresh_rotated = False
 
         if not self.access_token:
@@ -315,6 +334,7 @@ class TikTokPublisher:
                 video_size=video_size,
                 chunk_size=chunk_size,
                 total_chunks=total_chunks,
+                draft_inbox=draft_inbox,
             )
             self._upload_chunks(
                 upload_url=upload_url,
@@ -330,13 +350,17 @@ class TikTokPublisher:
                 or status_data.get("publicly_available_post_id")
                 or []
             )
-            if isinstance(post_ids, list) and post_ids:
+            if draft_inbox:
+                url = f"tiktok_inbox:{publish_id}"
+            elif isinstance(post_ids, list) and post_ids:
                 url = f"https://www.tiktok.com/@/video/{post_ids[0]}"
             else:
                 url = f"tiktok_publish_id:{publish_id} ({self.privacy_level})"
 
             notes = []
-            if self.privacy_level == "SELF_ONLY":
+            if draft_inbox:
+                notes.append("Borrador enviado al Inbox de TikTok (video.upload)")
+            elif self.privacy_level == "SELF_ONLY":
                 notes.append("Modo SELF_ONLY (privado/borrador listo para hacer público desde el móvil)")
             else:
                 notes.append(f"Modo {self.privacy_level}")
@@ -358,3 +382,7 @@ class TikTokPublisher:
                 success=False,
                 error=str(exc),
             )
+
+    def upload_video_draft(self, video_path: Path) -> PublishResult:
+        """Sube un video MP4 como borrador al Inbox de TikTok usando el scope video.upload."""
+        return self.publish_video(video_path, title="", draft_inbox=True)

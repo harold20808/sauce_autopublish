@@ -66,6 +66,18 @@ def _build_publishers() -> tuple[MetaPublisher, TikTokPublisher]:
     return meta, tiktok
 
 
+def _is_platform_configured(
+    platform_name: str,
+    meta_publisher: MetaPublisher,
+) -> bool:
+    """Indica si una plataforma de Meta tiene sus credenciales mínimas configuradas."""
+    if platform_name == "Instagram":
+        return bool(meta_publisher.ig_user_id and meta_publisher.ig_access_token)
+    if platform_name == "Facebook":
+        return bool(meta_publisher.fb_page_id and meta_publisher.fb_page_access_token)
+    return True
+
+
 def run_autopublish() -> int:
     """Ejecuta el ciclo completo de lectura en Drive/Sheets, publicación y notificación."""
     dry_run = _env_bool("DRY_RUN", default=False)
@@ -194,9 +206,7 @@ def run_autopublish() -> int:
                 pending_platforms: list[tuple[str, str, str]] = []
                 for platform_name, state_col, short_label in PLATFORM_SPECS:
                     current_state = row.get(state_col)
-                    if is_pending(current_state):
-                        pending_platforms.append((platform_name, state_col, short_label))
-                    else:
+                    if not is_pending(current_state):
                         status_label = current_state or "vacío"
                         report.results.append(
                             PublishResult(
@@ -206,9 +216,26 @@ def run_autopublish() -> int:
                                 note=f"Estado: {status_label}",
                             )
                         )
+                    elif not _is_platform_configured(platform_name, meta_publisher):
+                        report.results.append(
+                            PublishResult(
+                                platform=platform_name,
+                                success=True,
+                                skipped=True,
+                                note="Credenciales de Meta no configuradas",
+                            )
+                        )
+                        print(
+                            f"[Sauce] {video.name} -> {platform_name}: Omitido "
+                            "(credenciales de Meta no configuradas)."
+                        )
+                    else:
+                        pending_platforms.append((platform_name, state_col, short_label))
 
                 if not pending_platforms:
-                    print(f"[Sauce] {video.name}: Sin plataformas en 'Pendiente'; omitido.")
+                    print(
+                        f"[Sauce] {video.name}: Sin plataformas pendientes ejecutables; omitido."
+                    )
                     video_reports.append(report)
                     continue
 
@@ -252,7 +279,12 @@ def run_autopublish() -> int:
                     report.results.append(result)
                     now_str = get_peru_now().strftime("%Y-%m-%d %H:%M")
 
-                    if result.success:
+                    if result.skipped:
+                        print(
+                            f"[Sauce] {video.name} -> {platform_name}: Omitido "
+                            f"({result.note or 'sin detalle'})."
+                        )
+                    elif result.success:
                         updates: dict[str, str] = {
                             state_col: "Publicado",
                             "Notas_Error": update_error_notes(

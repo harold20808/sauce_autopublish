@@ -19,7 +19,7 @@ from dotenv import load_dotenv
 
 AUTH_URL_BASE = "https://www.tiktok.com/v2/auth/authorize/"
 TOKEN_URL = "https://open.tiktokapis.com/v2/oauth/token/"
-DEFAULT_REDIRECT_URI = "https://localhost:8000/callback"
+DEFAULT_REDIRECT_URI = "https://harold20808.github.io/sauce_autopublish/callback/"
 DEFAULT_SCOPES = "user.info.basic,video.upload,video.publish"
 PKCE_STATE_FILE = Path(".tiktok_pkce_state.json")
 
