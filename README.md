@@ -13,6 +13,7 @@ Sistema de publicación automática a costo **$0** ejecutado con **GitHub Action
    - Si no existe ninguno, crea uno automáticamente con las columnas exactas:
      `Fecha_Programada`, `Titulo`, `Archivo_MP4`, `Copy_Descripcion`, `Hashtags`, `Tema_Pilar`, `Tipo_Gancho`, `Estado_IG`, `Estado_FB`, `Estado_TikTok`, `URL_Publicacion`, `Notas_Error`.
    - **Sin duplicados**: solo publica en las plataformas cuyo estado sea `Pendiente` y actualiza cada plataforma en el Sheet inmediatamente al terminar (`Publicado` + URL o detalle en `Notas_Error`).
+   - **Archivado automático en Drive**: cuando el video queda marcado como `Publicado` en todas las redes activas, mueve automáticamente el archivo `.mp4` hacia la carpeta hermana `PUBLICADOS` (resuelta mediante `SAUCE_PUBLISHED_FOLDER_ID` o detectada dentro de la carpeta padre `CONTENIDO`).
 3. **Publica en 3 plataformas**:
    - **Instagram Reels** (Meta Graph API, subida binaria `resumable`).
    - **Facebook Reels** (Meta Graph API en la Página vinculada, flujo de 3 fases `start` -> `rupload` -> `finish`).
@@ -111,6 +112,7 @@ Sauce_Autopublish/
 | `GOOGLE_CREDENTIALS_JSON` | Sí | Contenido completo del archivo `.json` de la Service Account |
 | `SAUCE_SHEET_ID` | No | ID del Google Sheet de control (si se omite, lo busca o crea en `Lyra/Sauce`) |
 | `SAUCE_VIDEOS_FOLDER_ID` | No | ID de la carpeta de videos terminados dentro de `Lyra` (sin subcarpetas mensuales) |
+| `SAUCE_PUBLISHED_FOLDER_ID` | No | ID de la carpeta `PUBLICADOS` destino (si se omite, busca la carpeta hermana `PUBLICADOS` dentro de `CONTENIDO`) |
 | `META_ACCESS_TOKEN` | Sí* | Token de Meta Graph API (*o usa `IG_ACCESS_TOKEN` + `FB_PAGE_ACCESS_TOKEN`) |
 | `IG_USER_ID` | Sí | ID de cuenta profesional de Instagram |
 | `FB_PAGE_ID` | Sí | ID de la Página de Facebook |

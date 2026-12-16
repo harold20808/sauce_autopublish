@@ -60,6 +60,7 @@ jobs:
           GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
           SAUCE_SHEET_ID: ${{ secrets.SAUCE_SHEET_ID }}
           SAUCE_VIDEOS_FOLDER_ID: ${{ secrets.SAUCE_VIDEOS_FOLDER_ID }}
+          SAUCE_PUBLISHED_FOLDER_ID: ${{ secrets.SAUCE_PUBLISHED_FOLDER_ID || vars.SAUCE_PUBLISHED_FOLDER_ID }}
 
           # Meta Graph API (Instagram Reels & Facebook Reels)
           META_ACCESS_TOKEN: ${{ secrets.META_ACCESS_TOKEN }}

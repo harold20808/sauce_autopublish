@@ -96,8 +96,11 @@ from src.drive_sheets import (  # noqa: E402
     col_idx_to_letter,
     get_month_folder_name,
     get_peru_date,
+    is_inactive_platform_state,
     is_month_folder_name,
     is_pending,
+    is_published,
+    is_row_fully_published,
     matches_target_date,
     merge_publication_urls,
     normalize_date_str,
@@ -243,6 +246,91 @@ class TestDriveSheetsHelpers(unittest.TestCase):
         self.assertTrue(matches_target_date("2026-12-11_reel.mp4", dec_date))
         self.assertTrue(matches_target_date("11-12-2026_clip.mp4", dec_date))
 
+    def test_published_state_and_row_fully_published_helpers(self):
+        from src.drive_sheets import SheetRow
+
+        self.assertTrue(is_published("Publicado"))
+        self.assertTrue(is_published(" publicado "))
+        self.assertFalse(is_published("Pendiente"))
+        self.assertFalse(is_published("Error"))
+        self.assertFalse(is_published(""))
+
+        for inactive in ("", "-", "N/A", "na", "No aplica", "Omitido", "Desactivada", "skip"):
+            self.assertTrue(is_inactive_platform_state(inactive))
+        self.assertFalse(is_inactive_platform_state("Publicado"))
+        self.assertFalse(is_inactive_platform_state("Pendiente"))
+
+        # 3/3 Publicado -> True
+        row_all = SheetRow(
+            row_number=2,
+            values={
+                "Estado_IG": "Publicado",
+                "Estado_FB": "publicado",
+                "Estado_TikTok": "Publicado ",
+            },
+        )
+        self.assertTrue(is_row_fully_published(row_all))
+
+        # Redes inactivas + activas Publicado -> True
+        row_partial_active = SheetRow(
+            row_number=3,
+            values={
+                "Estado_IG": "Publicado",
+                "Estado_FB": "N/A",
+                "Estado_TikTok": "Omitido",
+            },
+        )
+        self.assertTrue(is_row_fully_published(row_partial_active))
+
+        # Una en Pendiente -> False
+        row_pending = SheetRow(
+            row_number=4,
+            values={
+                "Estado_IG": "Publicado",
+                "Estado_FB": "Pendiente",
+                "Estado_TikTok": "Omitido",
+            },
+        )
+        self.assertFalse(is_row_fully_published(row_pending))
+
+        # Una en Error -> False
+        row_error = SheetRow(
+            row_number=5,
+            values={
+                "Estado_IG": "Publicado",
+                "Estado_FB": "Error",
+                "Estado_TikTok": "Publicado",
+            },
+        )
+        self.assertFalse(is_row_fully_published(row_error))
+
+        # Todas inactivas o vacías -> False
+        row_inactive = SheetRow(
+            row_number=6,
+            values={
+                "Estado_IG": "",
+                "Estado_FB": "No aplica",
+                "Estado_TikTok": "-",
+            },
+        )
+        self.assertFalse(is_row_fully_published(row_inactive))
+
+        # Cabeceras parciales (solo Estado_IG y Estado_FB en el Sheet)
+        row_headers = SheetRow(
+            row_number=7,
+            values={
+                "Estado_IG": "Publicado",
+                "Estado_FB": "Publicado",
+                "Estado_TikTok": "Pendiente",
+            },
+        )
+        self.assertTrue(
+            is_row_fully_published(
+                row_headers,
+                available_headers=["Fecha_Programada", "Titulo", "Estado_IG", "Estado_FB"],
+            )
+        )
+
 
 class TestDriveSheetsManager(unittest.TestCase):
     def _build_manager(
@@ -250,6 +338,7 @@ class TestDriveSheetsManager(unittest.TestCase):
         *,
         sauce_sheet_id: str | None = None,
         sauce_videos_folder_id: str | None = None,
+        sauce_published_folder_id: str | None = None,
     ):
         drive = MagicMock()
         sheets = MagicMock()
@@ -258,6 +347,7 @@ class TestDriveSheetsManager(unittest.TestCase):
             credentials_json='{"type": "service_account"}',
             sauce_sheet_id=sauce_sheet_id,
             sauce_videos_folder_id=sauce_videos_folder_id,
+            sauce_published_folder_id=sauce_published_folder_id,
             drive_service=drive,
             sheets_service=sheets,
         )
@@ -496,6 +586,96 @@ class TestDriveSheetsManager(unittest.TestCase):
             row_empty_archivo,
         )
 
+    def test_get_published_folder_id_uses_explicit_id_or_url(self):
+        mgr_id, drive_id, _ = self._build_manager(sauce_published_folder_id="pub-direct-123")
+        self.assertEqual(mgr_id.get_published_folder_id(), "pub-direct-123")
+        drive_id.files().get.assert_not_called()
+
+        mgr_url, _, _ = self._build_manager(
+            sauce_published_folder_id="https://drive.google.com/drive/folders/pub-from-url-456?usp=sharing"
+        )
+        self.assertEqual(mgr_url.get_published_folder_id(), "pub-from-url-456")
+
+    def test_get_published_folder_id_finds_sibling_under_contenido_parent(self):
+        mgr, drive, _ = self._build_manager(sauce_videos_folder_id="videos-pendientes-id")
+        drive.files().get().execute.return_value = {
+            "id": "videos-pendientes-id",
+            "name": "POR_PUBLICAR",
+            "parents": ["contenido-parent-id"],
+        }
+        drive.files().list().execute.return_value = {
+            "files": [
+                {"id": "videos-pendientes-id", "name": "POR_PUBLICAR"},
+                {"id": "pub-sibling-id", "name": "PUBLICADOS"},
+            ]
+        }
+
+        resolved = mgr.get_published_folder_id()
+        self.assertEqual(resolved, "pub-sibling-id")
+        # Cacheado en segunda llamada
+        self.assertEqual(mgr.get_published_folder_id(), "pub-sibling-id")
+        self.assertEqual(drive.files().list.call_count, 2)  # 1 del mock setup + 1 real
+
+    def test_get_published_folder_id_fallback_contenido_and_not_found(self):
+        mgr, drive, _ = self._build_manager(sauce_videos_folder_id="videos-id")
+        drive.files().get().execute.return_value = {
+            "id": "videos-id",
+            "name": "VIDEOS",
+            "parents": [],
+        }
+        drive.files().list().execute.side_effect = [
+            # get_sauce_folder_id dentro de lyra-root-id
+            {"files": [{"id": "sauce-id", "name": "Sauce"}]},
+            # buscar CONTENIDO dentro de sauce-id
+            {"files": [{"id": "contenido-id", "name": "CONTENIDO"}]},
+            # buscar PUBLICADOS dentro de contenido-id
+            {"files": [{"id": "pub-fallback-id", "name": "PUBLICADOS"}]},
+        ]
+        self.assertEqual(mgr.get_published_folder_id(), "pub-fallback-id")
+
+        mgr_missing, drive_missing, _ = self._build_manager(sauce_videos_folder_id="videos-id")
+        drive_missing.files().get().execute.return_value = {
+            "id": "videos-id",
+            "name": "VIDEOS",
+            "parents": ["contenido-id"],
+        }
+        drive_missing.files().list().execute.return_value = {"files": []}
+        with self.assertRaises(FileNotFoundError):
+            mgr_missing.get_published_folder_id()
+
+    def test_move_file_to_folder_and_idempotency(self):
+        mgr, drive, _ = self._build_manager(sauce_published_folder_id="pub-dest-id")
+        drive.files().get().execute.return_value = {
+            "id": "vid-1",
+            "name": "RELOJ.mp4",
+            "parents": ["old-parent-1"],
+        }
+        drive.files().update().execute.return_value = {
+            "id": "vid-1",
+            "parents": ["pub-dest-id"],
+        }
+
+        # Se resuelve nombre de carpeta destino cuando viene de SAUCE_PUBLISHED_FOLDER_ID
+        drive.files().get().execute.side_effect = [
+            {"id": "vid-1", "name": "RELOJ.mp4", "parents": ["old-parent-1"]},
+            {"name": "PUBLICADOS"},
+        ]
+        dest_name = mgr.move_video_to_published_folder("vid-1")
+        self.assertEqual(dest_name, "PUBLICADOS")
+        update_kwargs = drive.files().update.call_args.kwargs
+        self.assertEqual(update_kwargs["fileId"], "vid-1")
+        self.assertEqual(update_kwargs["addParents"], "pub-dest-id")
+        self.assertEqual(update_kwargs["removeParents"], "old-parent-1")
+        self.assertTrue(update_kwargs["supportsAllDrives"])
+
+        # Si ya tiene como único padre a pub-dest-id, es idempotente y no llama update
+        drive.files().update.reset_mock()
+        drive.files().get().execute.side_effect = [
+            {"id": "vid-1", "name": "RELOJ.mp4", "parents": ["pub-dest-id"]},
+        ]
+        self.assertIsNone(mgr.move_video_to_published_folder("vid-1"))
+        drive.files().update.assert_not_called()
+
 
 class TestMetaPublisher(unittest.TestCase):
     def test_publish_instagram_reel_flow(self):
@@ -705,11 +885,13 @@ class TestNotifierAndIntegration(unittest.TestCase):
                         PublishResult("Facebook", False, error="Fallo <API>"),
                         PublishResult("TikTok", True, skipped=True, note="Estado: Publicado"),
                     ],
+                    moved_to_folder="PUBLICADOS",
                 )
             ],
         )
         self.assertIn("RELOJ &lt;Prueba&gt;", msg)
         self.assertIn("Fallo &lt;API&gt;", msg)
+        self.assertIn("📦 <b>Drive:</b> Movido a <code>PUBLICADOS</code>", msg)
         self.assertTrue(notifier.send_message(msg))
 
     def test_run_autopublish_idempotent_retry_on_partial_failure(self):
@@ -752,6 +934,7 @@ class TestNotifierAndIntegration(unittest.TestCase):
 
                     self.sauce_sheet_id = "sheet-1"
                     self.sauce_videos_folder_id = "videos-folder-1"
+                    self.moved_files = []
                     self.ctx = ControlSheetContext("sheet-1", "Hoja 1", list(SHEET_HEADERS))
                     self.row = SheetRow(
                         row_number=2,
@@ -795,6 +978,10 @@ class TestNotifierAndIntegration(unittest.TestCase):
                 def update_row_fields(self, ctx, row, updates):
                     row.values.update(updates)
 
+                def move_video_to_published_folder(self, file_id, videos_folder_id=None, sauce_folder_id=None):
+                    self.moved_files.append(file_id)
+                    return "PUBLICADOS"
+
             fake_mgr = FakeDriveSheetsManager()
 
             meta_mock = MagicMock()
@@ -833,18 +1020,21 @@ class TestNotifierAndIntegration(unittest.TestCase):
             ), patch.object(
                 TelegramNotifier, "send_execution_summary", autospec=True, side_effect=fake_send
             ):
-                # Ejecución 1: IG OK, FB falla, TikTok OK -> retorna 1
+                # Ejecución 1: IG OK, FB falla, TikTok OK -> retorna 1 y NO mueve a PUBLICADOS
                 rc1 = main.run_autopublish()
                 self.assertEqual(rc1, 1)
                 self.assertEqual(fake_mgr.row.values["Estado_IG"], "Publicado")
                 self.assertEqual(fake_mgr.row.values["Estado_FB"], "Pendiente")
                 self.assertEqual(fake_mgr.row.values["Estado_TikTok"], "Publicado")
                 self.assertIn("Timeout FB", fake_mgr.row.values["Notas_Error"])
+                self.assertEqual(fake_mgr.moved_files, [])
 
-                # Ejecución 2: Solo debe reintentar FB, sin duplicar IG ni TikTok -> retorna 0
+                # Ejecución 2: Solo debe reintentar FB, sin duplicar IG ni TikTok -> retorna 0 y mueve a PUBLICADOS
                 rc2 = main.run_autopublish()
                 self.assertEqual(rc2, 0)
                 self.assertEqual(fake_mgr.row.values["Estado_FB"], "Publicado")
+                self.assertEqual(fake_mgr.moved_files, ["drive-vid-1"])
+                self.assertEqual(sent_messages[1][0][0].moved_to_folder, "PUBLICADOS")
                 self.assertEqual(meta_mock.publish_instagram_reel.call_count, 1)
                 self.assertEqual(meta_mock.publish_facebook_reel.call_count, 2)
                 self.assertEqual(tiktok_mock.publish_video.call_count, 1)
@@ -1116,6 +1306,143 @@ class TestNotifierAndIntegration(unittest.TestCase):
             self.assertEqual(row_arb.values["Notas_Error"], "")
             self.assertEqual(len(sent_messages), 1)
             self.assertEqual(len(sent_messages[0][0]), 2)
+
+    def test_run_autopublish_moves_with_inactive_networks_respects_dry_run_and_handles_move_error(self):
+        """Mueve el .mp4 cuando las redes activas quedan Publicado (omitiendo inactivas), respeta DRY_RUN y tolera error al mover."""
+        from src.drive_sheets import ControlSheetContext, SheetRow
+
+        def _make_fake_mgr(move_side_effect=None):
+            class FakeMgr:
+                def __init__(self):
+                    self.sauce_sheet_id = "sheet-1"
+                    self.sauce_videos_folder_id = "videos-1"
+                    self.ctx = ControlSheetContext("sheet-1", "Control_Sauce", list(SHEET_HEADERS))
+                    self.moved_calls = []
+                    self.row = SheetRow(
+                        row_number=2,
+                        values={
+                            "Fecha_Programada": "2026-12-08",
+                            "Titulo": "RELOJ",
+                            "Archivo_MP4": "RELOJ - 8 DIC.mp4",
+                            "Copy_Descripcion": "Copy",
+                            "Hashtags": "#sauce",
+                            "Tema_Pilar": "Reflexión",
+                            "Tipo_Gancho": "Gancho",
+                            "Estado_IG": "Publicado",
+                            "Estado_FB": "Pendiente",
+                            "Estado_TikTok": "Omitido",
+                            "URL_Publicacion": "",
+                            "Notas_Error": "",
+                        },
+                    )
+
+                def get_sauce_folder_id(self):
+                    return "sauce-id"
+
+                def get_videos_folder_id(self, sauce_folder_id=None):
+                    return self.sauce_videos_folder_id
+
+                def get_folder_display_name(self, folder_id):
+                    return "Sauce"
+
+                def get_or_create_control_sheet(self, sauce_folder_id=None):
+                    return self.ctx
+
+                def read_sheet_rows(self, ctx):
+                    return [self.row]
+
+                def find_videos_for_date(self, target_date, sauce_folder_id=None):
+                    return [
+                        DriveVideoFile(
+                            file_id="drive-vid-99",
+                            name="RELOJ - 8 DIC.mp4",
+                            title="RELOJ",
+                            day=8,
+                            month_short="DIC",
+                        )
+                    ]
+
+                def find_matching_row(self, rows, video, target_date, total_videos_today=1):
+                    return self.row
+
+                def download_video(self, file_id, destination_path):
+                    p = Path(destination_path)
+                    p.write_bytes(b"mp4-content")
+                    return p
+
+                def update_row_fields(self, ctx, row, updates):
+                    row.values.update(updates)
+
+                def move_video_to_published_folder(self, file_id, videos_folder_id=None, sauce_folder_id=None):
+                    self.moved_calls.append(file_id)
+                    if move_side_effect:
+                        raise move_side_effect
+                    return "PUBLICADOS"
+
+            return FakeMgr()
+
+        base_env = {
+            "LYRA_ROOT_FOLDER_ID": "lyra-id",
+            "GOOGLE_CREDENTIALS_JSON": "{}",
+            "TARGET_DATE": "2026-12-08",
+            "TELEGRAM_BOT_TOKEN": "tg-tok",
+            "TELEGRAM_CHAT_ID": "tg-chat",
+        }
+
+        # Caso 1: DRY_RUN=true con todas las redes activas ya en Publicado -> no mueve en Drive
+        mgr_dry = _make_fake_mgr()
+        mgr_dry.row.values["Estado_FB"] = "Publicado"
+        with patch.dict(os.environ, {**base_env, "DRY_RUN": "true"}, clear=False), patch(
+            "main.DriveSheetsManager", return_value=mgr_dry
+        ), patch(
+            "main._build_publishers", return_value=(MagicMock(), MagicMock())
+        ), patch.object(
+            TelegramNotifier, "send_execution_summary", autospec=True, return_value=True
+        ):
+            self.assertEqual(main.run_autopublish(), 0)
+            self.assertEqual(mgr_dry.moved_calls, [])
+
+        # Caso 2: IG=Publicado, FB=Pendiente, TikTok=Omitido -> publica FB y mueve automáticamente
+        mgr_active = _make_fake_mgr()
+        meta_mock = MagicMock()
+        meta_mock.publish_facebook_reel.return_value = PublishResult(
+            "Facebook", True, url="https://facebook.com/reel/ok"
+        )
+        sent_reports = []
+        with patch.dict(os.environ, {**base_env, "DRY_RUN": "false"}, clear=False), patch(
+            "main.DriveSheetsManager", return_value=mgr_active
+        ), patch(
+            "main._build_publishers", return_value=(meta_mock, MagicMock())
+        ), patch.object(
+            TelegramNotifier,
+            "send_execution_summary",
+            autospec=True,
+            side_effect=lambda _self, target_date=None, video_reports=None, **_kw: sent_reports.append(video_reports) or True,
+        ):
+            self.assertEqual(main.run_autopublish(), 0)
+            self.assertEqual(mgr_active.row.values["Estado_FB"], "Publicado")
+            self.assertEqual(mgr_active.moved_calls, ["drive-vid-99"])
+            self.assertEqual(sent_reports[0][0].moved_to_folder, "PUBLICADOS")
+
+        # Caso 3: Error al mover (FileNotFoundError) -> conserva Publicado, devuelve 0 y agrega nota
+        mgr_err = _make_fake_mgr(move_side_effect=FileNotFoundError("Falta PUBLICADOS"))
+        sent_err_reports = []
+        with patch.dict(os.environ, {**base_env, "DRY_RUN": "false"}, clear=False), patch(
+            "main.DriveSheetsManager", return_value=mgr_err
+        ), patch(
+            "main._build_publishers", return_value=(meta_mock, MagicMock())
+        ), patch.object(
+            TelegramNotifier,
+            "send_execution_summary",
+            autospec=True,
+            side_effect=lambda _self, target_date=None, video_reports=None, **_kw: sent_err_reports.append(video_reports) or True,
+        ):
+            self.assertEqual(main.run_autopublish(), 0)
+            self.assertEqual(mgr_err.row.values["Estado_FB"], "Publicado")
+            self.assertIsNone(sent_err_reports[0][0].moved_to_folder)
+            self.assertTrue(
+                any("PUBLICADOS" in note for note in sent_err_reports[0][0].notes)
+            )
 
 
 class TestAuthTikTok(unittest.TestCase):

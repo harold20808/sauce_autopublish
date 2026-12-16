@@ -18,10 +18,12 @@ from src.drive_sheets import (
     MONTH_NAMES_ES,
     MONTH_SHORT_ES,
     DriveSheetsManager,
+    DriveVideoFile,
     build_caption,
     get_peru_date,
     get_peru_now,
     is_pending,
+    is_row_fully_published,
     merge_publication_urls,
     normalize_date_str,
     update_error_notes,
@@ -79,6 +81,28 @@ def _is_platform_configured(
     return True
 
 
+def _archive_published_video(
+    drive_sheets: DriveSheetsManager,
+    video: DriveVideoFile,
+    videos_folder_id: str,
+    sauce_folder_id: str | None,
+    report: VideoExecutionReport,
+) -> None:
+    """Mueve el .mp4 a la carpeta PUBLICADOS si el movimiento no falla."""
+    try:
+        dest_name = drive_sheets.move_video_to_published_folder(
+            video.file_id,
+            videos_folder_id=videos_folder_id,
+            sauce_folder_id=sauce_folder_id,
+        )
+        if dest_name:
+            report.moved_to_folder = dest_name
+            print(f"[Sauce] {video.name}: Movido en Drive a '{dest_name}'.")
+    except Exception as exc:
+        print(f"[Sauce] {video.name}: Aviso - no se pudo mover a PUBLICADOS: {exc}")
+        report.notes.append(f"No se pudo mover el .mp4 a PUBLICADOS: {exc}")
+
+
 def run_autopublish() -> int:
     """Ejecuta el ciclo completo de lectura en Drive/Sheets, publicación y notificación."""
     dry_run = _env_bool("DRY_RUN", default=False)
@@ -107,6 +131,7 @@ def run_autopublish() -> int:
             credentials_json=os.getenv("GOOGLE_CREDENTIALS_JSON", ""),
             sauce_sheet_id=os.getenv("SAUCE_SHEET_ID"),
             sauce_videos_folder_id=os.getenv("SAUCE_VIDEOS_FOLDER_ID"),
+            sauce_published_folder_id=os.getenv("SAUCE_PUBLISHED_FOLDER_ID"),
         )
         sauce_folder_id: str | None = None
         if not drive_sheets.sauce_sheet_id or not drive_sheets.sauce_videos_folder_id:
@@ -241,9 +266,24 @@ def run_autopublish() -> int:
                         pending_platforms.append((platform_name, state_col, short_label))
 
                 if not pending_platforms:
-                    print(
-                        f"[Sauce] {video.name}: Sin plataformas pendientes ejecutables; omitido."
-                    )
+                    if is_row_fully_published(row, available_headers=sheet_ctx.headers):
+                        if dry_run:
+                            print(
+                                f"[Sauce] DRY_RUN {video.name}: Publicado en todas las redes activas; "
+                                "se movería a PUBLICADOS."
+                            )
+                        else:
+                            _archive_published_video(
+                                drive_sheets=drive_sheets,
+                                video=video,
+                                videos_folder_id=videos_folder_id,
+                                sauce_folder_id=sauce_folder_id,
+                                report=report,
+                            )
+                    else:
+                        print(
+                            f"[Sauce] {video.name}: Sin plataformas pendientes ejecutables; omitido."
+                        )
                     video_reports.append(report)
                     continue
 
@@ -326,6 +366,15 @@ def run_autopublish() -> int:
                         print(
                             f"[Sauce] {video.name} -> {platform_name}: ERROR - {result.error}"
                         )
+
+                if is_row_fully_published(row, available_headers=sheet_ctx.headers):
+                    _archive_published_video(
+                        drive_sheets=drive_sheets,
+                        video=video,
+                        videos_folder_id=videos_folder_id,
+                        sauce_folder_id=sauce_folder_id,
+                        report=report,
+                    )
 
                 video_reports.append(report)
 

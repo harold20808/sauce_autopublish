@@ -24,6 +24,26 @@ GOOGLE_SCOPES = [
 FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
 SPREADSHEET_MIME_TYPE = "application/vnd.google-apps.spreadsheet"
 DEFAULT_SHEET_TITLE = "Control_Publicaciones_Sauce"
+DEFAULT_PUBLISHED_FOLDER_NAME = "PUBLICADOS"
+DEFAULT_CONTENT_PARENT_FOLDER_NAME = "CONTENIDO"
+INACTIVE_PLATFORM_STATES: frozenset[str] = frozenset(
+    {
+        "",
+        "-",
+        "n/a",
+        "na",
+        "no",
+        "no aplica",
+        "omitido",
+        "omitida",
+        "desactivado",
+        "desactivada",
+        "inactivo",
+        "inactiva",
+        "skip",
+        "skipped",
+    }
+)
 
 MONTH_NAMES_ES: dict[int, str] = {
     1: "ENERO",
@@ -353,6 +373,35 @@ def is_pending(status_value: str | None) -> bool:
     return (status_value or "").strip().lower() == "pendiente"
 
 
+def is_published(status_value: str | None) -> bool:
+    """Devuelve True cuando el estado corresponde a 'Publicado'."""
+    return _strip_accents(status_value or "").strip().lower() == "publicado"
+
+
+def is_inactive_platform_state(status_value: str | None) -> bool:
+    """Indica si el estado representa una red no activa o excluida en Control_Sauce."""
+    return _strip_accents(status_value or "").strip().lower() in INACTIVE_PLATFORM_STATES
+
+
+def is_row_fully_published(
+    row: SheetRow,
+    state_columns: tuple[str, ...] = ("Estado_IG", "Estado_FB", "Estado_TikTok"),
+    available_headers: list[str] | None = None,
+) -> bool:
+    """Devuelve True si todas las redes activas de la fila están marcadas como 'Publicado'."""
+    active_count = 0
+    for col in state_columns:
+        if available_headers is not None and col not in available_headers:
+            continue
+        val = row.get(col)
+        if is_inactive_platform_state(val):
+            continue
+        active_count += 1
+        if not is_published(val):
+            return False
+    return active_count > 0
+
+
 def build_caption(copy_descripcion: str, hashtags: str, fallback_title: str = "") -> str:
     """Combina Copy_Descripcion y Hashtags en un texto limpio para publicación."""
     copy_clean = (copy_descripcion or "").strip()
@@ -473,6 +522,7 @@ class DriveSheetsManager:
         credentials_json: str,
         sauce_sheet_id: str | None = None,
         sauce_videos_folder_id: str | None = None,
+        sauce_published_folder_id: str | None = None,
         drive_service: Any | None = None,
         sheets_service: Any | None = None,
     ) -> None:
@@ -482,6 +532,9 @@ class DriveSheetsManager:
 
         self.sauce_sheet_id = _extract_sheet_id(sauce_sheet_id)
         self.sauce_videos_folder_id = _extract_folder_id(sauce_videos_folder_id)
+        self.sauce_published_folder_id = _extract_folder_id(sauce_published_folder_id)
+        self._resolved_published_folder_id: str | None = None
+        self._resolved_published_folder_name: str | None = None
 
         if drive_service is not None and sheets_service is not None:
             self.drive = drive_service
@@ -704,6 +757,112 @@ class DriveSheetsManager:
         if not dest.exists() or dest.stat().st_size == 0:
             raise RuntimeError(f"El archivo descargado desde Drive ({file_id}) está vacío.")
         return dest
+
+    def get_published_folder_id(
+        self,
+        videos_folder_id: str | None = None,
+        sauce_folder_id: str | None = None,
+    ) -> str:
+        """Resuelve el ID de la carpeta hermana PUBLICADOS dentro de la carpeta padre."""
+        if self.sauce_published_folder_id:
+            return self.sauce_published_folder_id
+        if self._resolved_published_folder_id:
+            return self._resolved_published_folder_id
+
+        resolved_videos_id = videos_folder_id or self.get_videos_folder_id(sauce_folder_id)
+
+        try:
+            videos_meta = (
+                self.drive.files()
+                .get(fileId=resolved_videos_id, fields="id, name, parents", supportsAllDrives=True)
+                .execute()
+            )
+            for parent_id in videos_meta.get("parents") or []:
+                sibling = self.find_subfolder(str(parent_id), DEFAULT_PUBLISHED_FOLDER_NAME)
+                if sibling and str(sibling["id"]) != resolved_videos_id:
+                    self._resolved_published_folder_id = str(sibling["id"])
+                    self._resolved_published_folder_name = str(
+                        sibling.get("name") or DEFAULT_PUBLISHED_FOLDER_NAME
+                    )
+                    return self._resolved_published_folder_id
+        except Exception:
+            pass
+
+        search_roots: list[str] = []
+        if sauce_folder_id:
+            search_roots.append(sauce_folder_id)
+        else:
+            try:
+                search_roots.append(self.get_sauce_folder_id())
+            except Exception:
+                pass
+        if self.lyra_root_folder_id not in search_roots:
+            search_roots.append(self.lyra_root_folder_id)
+
+        for root_id in search_roots:
+            contenido = self.find_subfolder(root_id, DEFAULT_CONTENT_PARENT_FOLDER_NAME)
+            if not contenido:
+                continue
+            published = self.find_subfolder(str(contenido["id"]), DEFAULT_PUBLISHED_FOLDER_NAME)
+            if published and str(published["id"]) != resolved_videos_id:
+                self._resolved_published_folder_id = str(published["id"])
+                self._resolved_published_folder_name = str(
+                    published.get("name") or DEFAULT_PUBLISHED_FOLDER_NAME
+                )
+                return self._resolved_published_folder_id
+
+        raise FileNotFoundError(
+            f"No se encontró la carpeta hermana '{DEFAULT_PUBLISHED_FOLDER_NAME}' "
+            f"(dentro de '{DEFAULT_CONTENT_PARENT_FOLDER_NAME}'). "
+            "Créala en Google Drive o configura SAUCE_PUBLISHED_FOLDER_ID."
+        )
+
+    def move_file_to_folder(self, file_id: str, destination_folder_id: str) -> bool:
+        """Mueve un archivo en Google Drive a destination_folder_id (idempotente)."""
+        file_meta = (
+            self.drive.files()
+            .get(fileId=file_id, fields="id, name, parents", supportsAllDrives=True)
+            .execute()
+        )
+        current_parents = [str(p) for p in (file_meta.get("parents") or []) if p]
+        if current_parents == [destination_folder_id]:
+            return False
+
+        update_kwargs: dict[str, Any] = {
+            "fileId": file_id,
+            "fields": "id, parents",
+            "supportsAllDrives": True,
+        }
+        if destination_folder_id not in current_parents:
+            update_kwargs["addParents"] = destination_folder_id
+        parents_to_remove = [p for p in current_parents if p != destination_folder_id]
+        if parents_to_remove:
+            update_kwargs["removeParents"] = ",".join(parents_to_remove)
+
+        self.drive.files().update(**update_kwargs).execute()
+        return True
+
+    def move_video_to_published_folder(
+        self,
+        file_id: str,
+        videos_folder_id: str | None = None,
+        sauce_folder_id: str | None = None,
+    ) -> str | None:
+        """Mueve un .mp4 hacia la carpeta PUBLICADOS y devuelve el nombre de destino si se movió."""
+        dest_id = self.get_published_folder_id(
+            videos_folder_id=videos_folder_id,
+            sauce_folder_id=sauce_folder_id,
+        )
+        moved = self.move_file_to_folder(file_id, dest_id)
+        if not moved:
+            return None
+
+        if not self._resolved_published_folder_name:
+            if self.sauce_published_folder_id and dest_id == self.sauce_published_folder_id:
+                self._resolved_published_folder_name = self.get_folder_display_name(dest_id)
+            else:
+                self._resolved_published_folder_name = DEFAULT_PUBLISHED_FOLDER_NAME
+        return self._resolved_published_folder_name
 
     def _get_first_sheet_metadata(self, spreadsheet_id: str) -> tuple[int, str]:
         meta = (

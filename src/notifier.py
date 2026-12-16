@@ -22,6 +22,7 @@ class VideoExecutionReport:
     filename: str
     results: list[PublishResult] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    moved_to_folder: str | None = None
 
 
 class TelegramNotifier:
@@ -93,6 +94,11 @@ class TelegramNotifier:
                     else:
                         err = html.escape((res.error or "Error desconocido")[:300])
                         lines.append(f"  ❌ <b>{plat}:</b> Error — {err}")
+
+                if report.moved_to_folder:
+                    lines.append(
+                        f"  📦 <b>Drive:</b> Movido a <code>{html.escape(report.moved_to_folder)}</code>"
+                    )
 
                 for note in report.notes:
                     lines.append(f"  ⚠️ {html.escape(note)}")
