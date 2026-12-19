@@ -18,8 +18,32 @@ import requests
 
 META_GRAPH_BASE = "https://graph.facebook.com"
 META_RUPLOAD_IG_BASE = "https://rupload.facebook.com/ig-api-upload"
+TMPFILES_UPLOAD_URL = "https://tmpfiles.org/api/v1/upload"
+IG_IN_PROGRESS_RECOVERY_WAIT_SECONDS = 180
 
 logger = logging.getLogger(__name__)
+
+
+def to_tmpfiles_direct_url(url: str) -> str:
+    """Convierte una URL de página de tmpfiles.org a descarga directa HTTPS (/dl/...)."""
+    raw = str(url or "").strip()
+    if not raw:
+        raise MetaPublishError("La URL devuelta por tmpfiles.org está vacía.")
+    parts = urlsplit(raw)
+    if not parts.netloc:
+        raise MetaPublishError(f"URL inválida devuelta por tmpfiles.org: {raw}")
+    path = parts.path or "/"
+    if not path.startswith("/dl/"):
+        path = f"/dl/{path.lstrip('/')}"
+    return urlunsplit(("https", parts.netloc, path, parts.query, parts.fragment))
+
+
+def _is_rupload_processing_failed_400(exc: Exception) -> bool:
+    """Detecta el timeout conocido HTTP 400 ProcessingFailedError de rupload.facebook.com."""
+    text = str(exc or "")
+    return "HTTP 400" in text and (
+        "ProcessingFailedError" in text or "Request processing failed" in text
+    )
 
 
 def _sanitize_sensitive_text(text: str, tokens: tuple[str, ...] = ()) -> str:
@@ -494,11 +518,11 @@ class MetaPublisher:
             return payload
         return {"raw": raw_text}
 
-    def _fetch_ig_container_status_diagnostic(
+    def _fetch_ig_container_status(
         self,
         container_id: str,
         token: str,
-    ) -> str | None:
+    ) -> tuple[str | None, str | None]:
         """Consulta el estado del contenedor IG tras un fallo en rupload (best-effort)."""
         url = self._graph_url(container_id)
         try:
@@ -512,29 +536,163 @@ class MetaPublisher:
                 timeout=30,
             )
         except Exception:
-            return None
+            return None, None
 
         status_code = getattr(response, "status_code", None)
         raw_text = getattr(response, "text", None)
         if not isinstance(status_code, int) or not isinstance(raw_text, str):
-            return None
+            return None, None
 
         safe_raw = _sanitize_sensitive_text(raw_text.strip(), self._tokens_tuple())
         if not safe_raw:
-            return None
+            return None, None
 
-        self._log_meta_error(
-            platform="Instagram",
-            step="ig_rupload_error_container_status",
-            url=url,
-            status_code=status_code,
-            raw_response_text=safe_raw,
-            error_details=_extract_error_details(_parse_json_safe(response)),
+        payload = _parse_json_safe(response)
+        container_status: str | None = None
+        if status_code == 200 and isinstance(payload, dict):
+            raw_status = str(payload.get("status_code") or "").strip().upper()
+            container_status = raw_status or None
+
+        if container_status in {"IN_PROGRESS", "FINISHED"}:
+            print(
+                f"[Meta][Instagram][ig_rupload_error_container_status] "
+                f"HTTP={status_code} | URL={_sanitize_url(url, self._tokens_tuple())} | "
+                f"status_code={container_status} | response.text={safe_raw}",
+                flush=True,
+            )
+        else:
+            self._log_meta_error(
+                platform="Instagram",
+                step="ig_rupload_error_container_status",
+                url=url,
+                status_code=status_code,
+                raw_response_text=safe_raw,
+                error_details=_extract_error_details(payload),
+            )
+        return container_status, f"container_status(HTTP {status_code})={safe_raw}"
+
+    def _upload_to_temp_url(self, video_path: Path) -> str:
+        """Sube el MP4 normalizado a tmpfiles.org y devuelve el enlace directo HTTPS (/dl/)."""
+        file_size = video_path.stat().st_size
+        print(
+            f"[Meta][Instagram] Subiendo {video_path.name} ({file_size} bytes) a "
+            f"{TMPFILES_UPLOAD_URL} para fallback video_url...",
+            flush=True,
         )
-        return f"container_status(HTTP {status_code})={safe_raw}"
+        try:
+            with video_path.open("rb") as fh:
+                response = self.session.post(
+                    TMPFILES_UPLOAD_URL,
+                    files={"file": ("reel.mp4", fh, "video/mp4")},
+                    timeout=300,
+                )
+        except requests.RequestException as exc:
+            safe_exc = _sanitize_sensitive_text(str(exc), self._tokens_tuple())
+            raise MetaPublishError(f"Error subiendo video temporal a tmpfiles.org: {safe_exc}") from exc
 
-    def _wait_for_ig_container(self, container_id: str, token: str) -> None:
-        deadline = time.monotonic() + self.max_wait_seconds
+        status_code = getattr(response, "status_code", 0)
+        raw_text = getattr(response, "text", None) or ""
+        payload = _parse_json_safe(response)
+
+        if status_code >= 400:
+            self._log_meta_error(
+                platform="Instagram",
+                step="ig_tmpfiles_upload",
+                url=TMPFILES_UPLOAD_URL,
+                status_code=status_code,
+                raw_response_text=raw_text,
+                error_details=_extract_error_details(payload),
+            )
+            raise MetaPublishError(
+                f"tmpfiles.org respondió HTTP {status_code}: "
+                f"{_sanitize_sensitive_text(raw_text.strip(), self._tokens_tuple())}"
+            )
+
+        if not isinstance(payload, dict) or str(payload.get("status") or "").lower() != "success":
+            self._log_meta_error(
+                platform="Instagram",
+                step="ig_tmpfiles_upload",
+                url=TMPFILES_UPLOAD_URL,
+                status_code=status_code,
+                raw_response_text=raw_text,
+            )
+            raise MetaPublishError(
+                f"Respuesta inesperada de tmpfiles.org (HTTP {status_code}): "
+                f"{_sanitize_sensitive_text(raw_text.strip(), self._tokens_tuple())}"
+            )
+
+        data_obj = payload.get("data")
+        raw_url = str(data_obj.get("url") or "").strip() if isinstance(data_obj, dict) else ""
+        direct_url = to_tmpfiles_direct_url(raw_url)
+        print(
+            f"[Meta][Instagram] Fallback video_url listo: {direct_url}",
+            flush=True,
+        )
+        return direct_url
+
+    def _publish_instagram_reel_via_video_url(
+        self,
+        normalized_path: Path,
+        caption: str,
+    ) -> PublishResult:
+        """Publica un Reel en Instagram creando un nuevo contenedor vía video_url asíncrono."""
+        direct_video_url = self._upload_to_temp_url(normalized_path)
+
+        init_data = self._request_json(
+            "POST",
+            self._graph_url(f"{self.ig_user_id}/media"),
+            data={
+                "media_type": "REELS",
+                "video_url": direct_video_url,
+                "caption": caption[:2200],
+                "share_to_feed": "true",
+                "access_token": self.ig_access_token,
+            },
+            platform="Instagram",
+            step="ig_create_container_video_url",
+        )
+        container_id = str(init_data.get("id") or "")
+        if not container_id:
+            raise MetaPublishError(
+                f"Respuesta inesperada creando contenedor IG (video_url): {init_data}"
+            )
+
+        print(
+            f"[Meta][Instagram] Contenedor video_url creado: container_id={container_id}, "
+            f"video_url={direct_video_url}",
+            flush=True,
+        )
+        self._wait_for_ig_container(container_id, self.ig_access_token)
+
+        publish_data = self._request_json(
+            "POST",
+            self._graph_url(f"{self.ig_user_id}/media_publish"),
+            data={
+                "creation_id": container_id,
+                "access_token": self.ig_access_token,
+            },
+            platform="Instagram",
+            step="ig_media_publish_video_url",
+        )
+        media_id = str(publish_data.get("id") or container_id)
+        permalink = self._fetch_ig_permalink(media_id, self.ig_access_token)
+        return PublishResult(
+            platform="Instagram",
+            success=True,
+            media_id=media_id,
+            url=permalink or f"ig_media:{media_id}",
+            note="Publicado vía fallback video_url",
+        )
+
+    def _wait_for_ig_container(
+        self,
+        container_id: str,
+        token: str,
+        *,
+        max_wait_seconds: int | None = None,
+    ) -> None:
+        effective_wait = self.max_wait_seconds if max_wait_seconds is None else max(1, int(max_wait_seconds))
+        deadline = time.monotonic() + effective_wait
         url = self._graph_url(container_id)
         while True:
             status_data = self._request_json(
@@ -568,7 +726,7 @@ class MetaPublisher:
 
             if time.monotonic() >= deadline:
                 raise MetaPublishError(
-                    f"Tiempo de espera agotado ({self.max_wait_seconds}s) procesando Reel en Instagram "
+                    f"Tiempo de espera agotado ({effective_wait}s) procesando Reel en Instagram "
                     f"(último estado: {status_code or 'DESCONOCIDO'})."
                 )
             time.sleep(self.poll_interval)
@@ -657,6 +815,9 @@ class MetaPublisher:
                 flush=True,
             )
 
+            primary_error = ""
+            need_video_url_fallback = False
+
             try:
                 self._upload_binary_to_rupload(
                     upload_uri,
@@ -666,16 +827,65 @@ class MetaPublisher:
                     step="ig_rupload_binary",
                     content_type="application/octet-stream",
                 )
-            except MetaPublishError as exc:
-                diagnostic = self._fetch_ig_container_status_diagnostic(
+            except MetaPublishError as rupload_exc:
+                container_status, diagnostic = self._fetch_ig_container_status(
                     container_id,
                     self.ig_access_token,
                 )
-                if diagnostic:
-                    raise MetaPublishError(f"{exc} | {diagnostic}") from exc
-                raise
+                primary_error = f"{rupload_exc} | {diagnostic}" if diagnostic else str(rupload_exc)
 
-            self._wait_for_ig_container(container_id, self.ig_access_token)
+                if _is_rupload_processing_failed_400(rupload_exc) and container_status in {
+                    "IN_PROGRESS",
+                    "FINISHED",
+                }:
+                    if container_status == "IN_PROGRESS":
+                        recovery_wait = min(
+                            self.max_wait_seconds,
+                            IG_IN_PROGRESS_RECOVERY_WAIT_SECONDS,
+                        )
+                        print(
+                            f"[Meta][Instagram] rupload devolvió HTTP 400 ProcessingFailedError, "
+                            f"pero el contenedor {container_id} sigue en IN_PROGRESS. "
+                            f"Esperando hasta {recovery_wait}s...",
+                            flush=True,
+                        )
+                        try:
+                            self._wait_for_ig_container(
+                                container_id,
+                                self.ig_access_token,
+                                max_wait_seconds=recovery_wait,
+                            )
+                        except MetaPublishError as wait_exc:
+                            primary_error = f"{primary_error} | {wait_exc}"
+                            need_video_url_fallback = True
+                    else:
+                        print(
+                            f"[Meta][Instagram] rupload devolvió HTTP 400 ProcessingFailedError, "
+                            f"pero el contenedor {container_id} ya está en FINISHED. "
+                            "Continuando con media_publish...",
+                            flush=True,
+                        )
+                else:
+                    need_video_url_fallback = True
+            else:
+                try:
+                    self._wait_for_ig_container(container_id, self.ig_access_token)
+                except MetaPublishError as wait_exc:
+                    primary_error = str(wait_exc)
+                    need_video_url_fallback = True
+
+            if need_video_url_fallback:
+                print(
+                    f"[Meta][Instagram] Activando fallback automático vía video_url "
+                    f"tras fallo en resumable upload ({container_id}).",
+                    flush=True,
+                )
+                try:
+                    return self._publish_instagram_reel_via_video_url(normalized_path, caption)
+                except Exception as fallback_exc:
+                    raise MetaPublishError(
+                        f"{primary_error} | Fallback video_url también falló: {fallback_exc}"
+                    ) from fallback_exc
 
             publish_data = self._request_json(
                 "POST",

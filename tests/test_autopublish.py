@@ -114,6 +114,7 @@ from src.meta_publisher import (  # noqa: E402
     MetaPublisher,
     PublishResult,
     normalize_video_for_instagram,
+    to_tmpfiles_direct_url,
 )
 from src.notifier import TelegramNotifier, VideoExecutionReport  # noqa: E402
 from src.tiktok_publisher import (  # noqa: E402
@@ -994,7 +995,7 @@ class TestMetaPublisher(unittest.TestCase):
 
             self.assertFalse(res.success)
             self.assertFalse(created_paths[0].exists())
-            rupload_call = session.post.call_args
+            rupload_call = session.post.call_args_list[0]
             self.assertEqual(
                 rupload_call.kwargs["headers"],
                 {
@@ -1053,6 +1054,226 @@ class TestMetaPublisher(unittest.TestCase):
             self.assertIn(status_raw, err_text)
             self.assertIn(status_raw, stdout_buf.getvalue())
             self.assertIn(status_raw, log_file.read_text(encoding="utf-8"))
+
+    def test_to_tmpfiles_direct_url_variants(self):
+        self.assertEqual(
+            to_tmpfiles_direct_url("http://tmpfiles.org/12345/reel.mp4"),
+            "https://tmpfiles.org/dl/12345/reel.mp4",
+        )
+        self.assertEqual(
+            to_tmpfiles_direct_url("https://tmpfiles.org/999/video.mp4"),
+            "https://tmpfiles.org/dl/999/video.mp4",
+        )
+        self.assertEqual(
+            to_tmpfiles_direct_url("https://tmpfiles.org/dl/999/video.mp4"),
+            "https://tmpfiles.org/dl/999/video.mp4",
+        )
+        with self.assertRaises(MetaPublishError):
+            to_tmpfiles_direct_url("")
+
+    def test_publish_instagram_reel_recovers_when_rupload_400_processing_failed_but_container_in_progress(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            video_path = Path(tmp) / "EP2 - CLARA - 18 DIC.mp4"
+            video_path.write_bytes(b"0123456789")
+            fake_norm, created_paths = self._make_fake_normalizer(b"0123456789")
+
+            rupload_err = {
+                "debug_info": {
+                    "retriable": False,
+                    "type": "ProcessingFailedError",
+                    "message": "Request processing failed",
+                }
+            }
+            session = MagicMock()
+            session.request.side_effect = [
+                # 1. Crear contenedor resumable
+                FakeResponse(
+                    200,
+                    {
+                        "id": "ig-cont-rec",
+                        "uri": "https://rupload.facebook.com/ig-api-upload/v22.0/ig-cont-rec",
+                    },
+                ),
+                # 2. Diagnóstico tras HTTP 400 -> IN_PROGRESS
+                FakeResponse(200, {"status_code": "IN_PROGRESS"}),
+                # 3. media_publish (tras _wait_for_ig_container FINISHED)
+                FakeResponse(200, {"id": "ig-media-rec"}),
+                # 4. permalink
+                FakeResponse(200, {"permalink": "https://www.instagram.com/reel/RECOVERED/"}),
+            ]
+            session.post.return_value = FakeResponse(400, rupload_err, text=json.dumps(rupload_err))
+
+            pub = MetaPublisher(
+                ig_user_id="17841400000000",
+                ig_access_token="ig-tok",
+                poll_interval=1,
+                max_wait_seconds=300,
+                session=session,
+            )
+            with patch(
+                "src.meta_publisher.normalize_video_for_instagram",
+                side_effect=fake_norm,
+            ), patch.object(
+                pub, "_wait_for_ig_container", return_value=None
+            ) as wait_mock:
+                res = pub.publish_instagram_reel(video_path, "Recuperación IN_PROGRESS")
+
+            self.assertTrue(res.success)
+            self.assertEqual(res.media_id, "ig-media-rec")
+            self.assertEqual(res.url, "https://www.instagram.com/reel/RECOVERED/")
+            wait_mock.assert_called_once_with("ig-cont-rec", "ig-tok", max_wait_seconds=180)
+            # Solo llamó a rupload (nunca a tmpfiles.org)
+            self.assertEqual(session.post.call_count, 1)
+            self.assertIn("rupload.facebook.com", session.post.call_args.args[0])
+            self.assertFalse(created_paths[0].exists())
+
+    def test_publish_instagram_reel_fallback_to_video_url_when_rupload_fails_and_container_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            video_path = Path(tmp) / "EP2 - CLARA - 18 DIC.mp4"
+            video_path.write_bytes(b"0123456789")
+            fake_norm, created_paths = self._make_fake_normalizer(b"0123456789")
+
+            rupload_err = {
+                "debug_info": {
+                    "retriable": False,
+                    "type": "ProcessingFailedError",
+                    "message": "Request processing failed",
+                }
+            }
+            tmpfiles_resp = {
+                "status": "success",
+                "data": {"url": "http://tmpfiles.org/555666/reel.mp4"},
+            }
+            session = MagicMock()
+            session.request.side_effect = [
+                # 1. Crear contenedor resumable
+                FakeResponse(
+                    200,
+                    {
+                        "id": "ig-cont-1",
+                        "uri": "https://rupload.facebook.com/ig-api-upload/v22.0/ig-cont-1",
+                    },
+                ),
+                # 2. Diagnóstico tras HTTP 400 -> ERROR
+                FakeResponse(200, {"status_code": "ERROR", "status": "Error: Failed"}),
+                # 3. Crear nuevo contenedor con video_url
+                FakeResponse(200, {"id": "ig-cont-url-2"}),
+                # 4. Poll -> FINISHED
+                FakeResponse(200, {"status_code": "FINISHED"}),
+                # 5. media_publish
+                FakeResponse(200, {"id": "ig-media-url-99"}),
+                # 6. permalink
+                FakeResponse(200, {"permalink": "https://www.instagram.com/reel/VIA_URL/"}),
+            ]
+            session.post.side_effect = [
+                FakeResponse(400, rupload_err, text=json.dumps(rupload_err)),
+                FakeResponse(200, tmpfiles_resp, text=json.dumps(tmpfiles_resp)),
+            ]
+
+            pub = MetaPublisher(
+                ig_user_id="17841400000000",
+                ig_access_token="ig-tok",
+                poll_interval=1,
+                session=session,
+            )
+            with patch(
+                "src.meta_publisher.normalize_video_for_instagram",
+                side_effect=fake_norm,
+            ):
+                res = pub.publish_instagram_reel(video_path, "Fallback video_url")
+
+            self.assertTrue(res.success)
+            self.assertEqual(res.media_id, "ig-media-url-99")
+            self.assertEqual(res.url, "https://www.instagram.com/reel/VIA_URL/")
+            self.assertIn("video_url", res.note or "")
+            self.assertFalse(created_paths[0].exists())
+
+            # Verificar subida a tmpfiles.org
+            self.assertEqual(session.post.call_count, 2)
+            self.assertEqual(
+                session.post.call_args_list[1].args[0],
+                "https://tmpfiles.org/api/v1/upload",
+            )
+
+            # Verificar nuevo contenedor con video_url HTTPS /dl/ y sin upload_type
+            fallback_create_call = session.request.call_args_list[2]
+            self.assertEqual(
+                fallback_create_call.kwargs["data"]["video_url"],
+                "https://tmpfiles.org/dl/555666/reel.mp4",
+            )
+            self.assertNotIn("upload_type", fallback_create_call.kwargs["data"])
+            self.assertEqual(fallback_create_call.kwargs["data"]["media_type"], "REELS")
+
+            publish_call = session.request.call_args_list[4]
+            self.assertEqual(publish_call.kwargs["data"]["creation_id"], "ig-cont-url-2")
+
+    def test_publish_instagram_reel_fallback_to_video_url_when_in_progress_later_turns_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            video_path = Path(tmp) / "EP2 - CLARA - 18 DIC.mp4"
+            video_path.write_bytes(b"0123456789")
+            fake_norm, created_paths = self._make_fake_normalizer(b"0123456789")
+
+            rupload_err = {
+                "debug_info": {
+                    "retriable": False,
+                    "type": "ProcessingFailedError",
+                    "message": "Request processing failed",
+                }
+            }
+            tmpfiles_resp = {
+                "status": "success",
+                "data": {"url": "https://tmpfiles.org/777888/reel.mp4"},
+            }
+            session = MagicMock()
+            session.request.side_effect = [
+                # 1. Crear contenedor resumable
+                FakeResponse(
+                    200,
+                    {
+                        "id": "ig-cont-1",
+                        "uri": "https://rupload.facebook.com/ig-api-upload/v22.0/ig-cont-1",
+                    },
+                ),
+                # 2. Diagnóstico tras HTTP 400 -> IN_PROGRESS
+                FakeResponse(200, {"status_code": "IN_PROGRESS"}),
+                # 3. Poll durante recuperación -> ERROR
+                FakeResponse(200, {"status_code": "ERROR", "status": "Error: Timeout"}),
+                # 4. Crear contenedor fallback con video_url
+                FakeResponse(200, {"id": "ig-cont-url-3"}),
+                # 5. Poll fallback -> FINISHED
+                FakeResponse(200, {"status_code": "FINISHED"}),
+                # 6. media_publish fallback
+                FakeResponse(200, {"id": "ig-media-url-100"}),
+                # 7. permalink
+                FakeResponse(200, {"permalink": "https://www.instagram.com/reel/VIA_URL_2/"}),
+            ]
+            session.post.side_effect = [
+                FakeResponse(400, rupload_err, text=json.dumps(rupload_err)),
+                FakeResponse(200, tmpfiles_resp, text=json.dumps(tmpfiles_resp)),
+            ]
+
+            pub = MetaPublisher(
+                ig_user_id="17841400000000",
+                ig_access_token="ig-tok",
+                poll_interval=1,
+                session=session,
+            )
+            with patch(
+                "src.meta_publisher.normalize_video_for_instagram",
+                side_effect=fake_norm,
+            ), patch("src.meta_publisher.time.sleep", return_value=None):
+                res = pub.publish_instagram_reel(video_path, "Fallback tras IN_PROGRESS -> ERROR")
+
+            self.assertTrue(res.success)
+            self.assertEqual(res.media_id, "ig-media-url-100")
+            self.assertEqual(res.url, "https://www.instagram.com/reel/VIA_URL_2/")
+            self.assertIn("video_url", res.note or "")
+            self.assertFalse(created_paths[0].exists())
+            fallback_create_call = session.request.call_args_list[3]
+            self.assertEqual(
+                fallback_create_call.kwargs["data"]["video_url"],
+                "https://tmpfiles.org/dl/777888/reel.mp4",
+            )
 
     def test_publish_facebook_reel_flow(self):
         with tempfile.TemporaryDirectory() as tmp:
