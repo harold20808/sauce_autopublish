@@ -712,6 +712,12 @@ class TestMetaPublisher(unittest.TestCase):
 
             self.assertTrue(res.success)
             self.assertEqual(res.url, "https://www.instagram.com/reel/ABC/")
+
+            init_call = session.request.call_args_list[0]
+            self.assertEqual(init_call.kwargs["data"]["upload_type"], "resumable")
+            self.assertEqual(init_call.kwargs["data"]["media_type"], "REELS")
+            self.assertNotIn("video_url", init_call.kwargs["data"])
+
             rupload_call = session.post.call_args
             self.assertEqual(
                 rupload_call.args[0],
@@ -720,6 +726,196 @@ class TestMetaPublisher(unittest.TestCase):
             self.assertEqual(rupload_call.kwargs["headers"]["Authorization"], "OAuth ig-tok")
             self.assertEqual(rupload_call.kwargs["headers"]["offset"], "0")
             self.assertEqual(rupload_call.kwargs["headers"]["file_size"], "10")
+            self.assertEqual(rupload_call.kwargs["headers"]["Content-Length"], "10")
+            self.assertEqual(rupload_call.kwargs["headers"]["Content-Type"], "video/mp4")
+
+    def test_publish_instagram_reel_fallback_rupload_uri(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            video_path = Path(tmp) / "fallback.mp4"
+            video_path.write_bytes(b"12345")
+
+            session = MagicMock()
+            session.request.side_effect = [
+                FakeResponse(200, {"id": "ig-container-only-id"}),
+                FakeResponse(200, {"status_code": "FINISHED"}),
+                FakeResponse(200, {"id": "ig-media-888"}),
+                FakeResponse(200, {"permalink": "https://www.instagram.com/reel/DEF/"}),
+            ]
+            session.post.return_value = FakeResponse(200, {"success": True})
+
+            pub = MetaPublisher(
+                ig_user_id="17841400000000",
+                ig_access_token="ig-tok-fallback",
+                api_version="v22.0",
+                poll_interval=1,
+                session=session,
+            )
+            res = pub.publish_instagram_reel(video_path, "Fallback URI")
+
+            self.assertTrue(res.success)
+            rupload_call = session.post.call_args
+            self.assertEqual(
+                rupload_call.args[0],
+                "https://rupload.facebook.com/ig-api-upload/v22.0/ig-container-only-id",
+            )
+            self.assertEqual(rupload_call.kwargs["headers"]["Content-Type"], "video/mp4")
+            self.assertEqual(rupload_call.kwargs["headers"]["Content-Length"], "5")
+
+    def test_publish_instagram_reel_logs_full_error_response_with_subcode_and_user_msg(self):
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            video_path = Path(tmp) / "bad_codec.mp4"
+            video_path.write_bytes(b"abcdef")
+            log_file = Path(tmp) / "logs" / "meta_ig.log"
+            secret_tok = "IG_SUPER_SECRET_TOKEN_123"
+            error_payload = {
+                "error": {
+                    "message": f"Invalid video codec with token {secret_tok}",
+                    "type": "OAuthException",
+                    "code": 36000,
+                    "error_subcode": 2207052,
+                    "error_user_title": "Formato de video no compatible",
+                    "error_user_msg": "El archivo debe usar códec H.264 y audio AAC.",
+                    "fbtrace_id": "TRACE_ABC_999",
+                }
+            }
+            raw_body = json.dumps(error_payload, ensure_ascii=False)
+
+            session = MagicMock()
+            session.request.return_value = FakeResponse(400, error_payload, text=raw_body)
+
+            pub = MetaPublisher(
+                ig_user_id="17841400000000",
+                ig_access_token=secret_tok,
+                session=session,
+                error_log_path=log_file,
+            )
+            stdout_buf = io.StringIO()
+            with contextlib.redirect_stdout(stdout_buf):
+                res = pub.publish_instagram_reel(video_path, "Caption de prueba")
+
+            self.assertFalse(res.success)
+            self.assertIsNotNone(res.error)
+            self.assertIn("error_subcode=2207052", res.error or "")
+            self.assertIn("El archivo debe usar códec H.264 y audio AAC.", res.error or "")
+            self.assertIn("TRACE_ABC_999", res.error or "")
+            self.assertNotIn(secret_tok, res.error or "")
+
+            expected_sanitized_raw = raw_body.replace(secret_tok, "***")
+            self.assertIn(expected_sanitized_raw, res.error or "")
+
+            printed = stdout_buf.getvalue()
+            self.assertIn("error_subcode=2207052", printed)
+            self.assertIn("error_user_msg=El archivo debe usar códec H.264 y audio AAC.", printed)
+            self.assertIn(expected_sanitized_raw, printed)
+            self.assertNotIn(secret_tok, printed)
+
+            self.assertTrue(log_file.exists())
+            saved_log = log_file.read_text(encoding="utf-8")
+            self.assertIn("error_subcode=2207052", saved_log)
+            self.assertIn("error_user_msg=El archivo debe usar códec H.264 y audio AAC.", saved_log)
+            self.assertIn(expected_sanitized_raw, saved_log)
+            self.assertNotIn(secret_tok, saved_log)
+            self.assertEqual(pub.last_error_response, expected_sanitized_raw)
+
+    def test_publish_instagram_reel_logs_full_rupload_debug_info_and_container_status(self):
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            video_path = Path(tmp) / "rupload_fail.mp4"
+            video_path.write_bytes(b"0123456789")
+            log_file = Path(tmp) / "meta_rupload.log"
+
+            rupload_error_payload = {
+                "debug_info": {
+                    "retriable": False,
+                    "type": "ProcessingFailedError",
+                    "message": "Request processing failed",
+                }
+            }
+            rupload_raw = json.dumps(rupload_error_payload)
+            status_payload = {
+                "status_code": "ERROR",
+                "status": "Error: Video codec not supported (2207077)",
+            }
+            status_raw = json.dumps(status_payload)
+
+            session = MagicMock()
+            session.request.side_effect = [
+                FakeResponse(
+                    200,
+                    {
+                        "id": "ig-container-fail-1",
+                        "uri": "https://rupload.facebook.com/ig-api-upload/v22.0/ig-container-fail-1",
+                    },
+                ),
+                FakeResponse(200, status_payload, text=status_raw),
+            ]
+            session.post.return_value = FakeResponse(400, rupload_error_payload, text=rupload_raw)
+
+            pub = MetaPublisher(
+                ig_user_id="17841400000000",
+                ig_access_token="ig-tok-secret",
+                session=session,
+                error_log_path=log_file,
+            )
+            stdout_buf = io.StringIO()
+            with contextlib.redirect_stdout(stdout_buf):
+                res = pub.publish_instagram_reel(video_path, "Prueba rupload")
+
+            self.assertFalse(res.success)
+            self.assertIn("ProcessingFailedError", res.error or "")
+            self.assertIn("Request processing failed", res.error or "")
+            self.assertIn(rupload_raw, res.error or "")
+            self.assertIn(status_raw, res.error or "")
+            self.assertNotIn("ig-tok-secret", res.error or "")
+
+            printed = stdout_buf.getvalue()
+            self.assertIn("ig_rupload_binary", printed)
+            self.assertIn(rupload_raw, printed)
+            self.assertIn("ig_rupload_error_container_status", printed)
+            self.assertIn(status_raw, printed)
+
+            saved_log = log_file.read_text(encoding="utf-8")
+            self.assertIn(rupload_raw, saved_log)
+            self.assertIn(status_raw, saved_log)
+
+    def test_wait_for_ig_container_logs_full_error_status(self):
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "container_err.log"
+            status_payload = {
+                "id": "ig-container-err",
+                "status_code": "ERROR",
+                "status": "Error: Media download has failed. The media URI doesn't meet our requirements.",
+            }
+            status_raw = json.dumps(status_payload)
+
+            session = MagicMock()
+            session.request.return_value = FakeResponse(200, status_payload, text=status_raw)
+
+            pub = MetaPublisher(
+                ig_user_id="17841400000000",
+                ig_access_token="ig-tok",
+                poll_interval=1,
+                session=session,
+                error_log_path=log_file,
+            )
+            stdout_buf = io.StringIO()
+            with contextlib.redirect_stdout(stdout_buf):
+                with self.assertRaises(Exception) as ctx:
+                    pub._wait_for_ig_container("ig-container-err", "ig-tok")
+
+            err_text = str(ctx.exception)
+            self.assertIn("ig-container-err", err_text)
+            self.assertIn(status_raw, err_text)
+            self.assertIn(status_raw, stdout_buf.getvalue())
+            self.assertIn(status_raw, log_file.read_text(encoding="utf-8"))
 
     def test_publish_facebook_reel_flow(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -750,6 +946,13 @@ class TestMetaPublisher(unittest.TestCase):
             res = pub.publish_facebook_reel(video_path, "Desc FB #sauce")
             self.assertTrue(res.success)
             self.assertEqual(res.url, "https://www.facebook.com/reel/fb-vid-55/")
+
+            fb_rupload_call = session.post.call_args
+            self.assertEqual(
+                fb_rupload_call.kwargs["headers"]["Content-Type"],
+                "application/octet-stream",
+            )
+            self.assertEqual(fb_rupload_call.kwargs["headers"]["Content-Length"], "10")
 
             finish_call = session.request.call_args_list[1]
             self.assertEqual(finish_call.kwargs["data"]["upload_phase"], "finish")

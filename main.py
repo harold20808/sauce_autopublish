@@ -57,6 +57,7 @@ def _build_publishers() -> tuple[MetaPublisher, TikTokPublisher]:
         ig_access_token=ig_token,
         fb_page_access_token=fb_token,
         api_version=os.getenv("META_API_VERSION") or "v22.0",
+        error_log_path=Path(os.getenv("META_ERROR_LOG_PATH") or "logs/meta_instagram_errors.log"),
     )
 
     tiktok = TikTokPublisher(

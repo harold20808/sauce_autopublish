@@ -455,7 +455,7 @@ def update_error_notes(
     ]
     if error_msg:
         ts = timestamp_str or get_peru_now().strftime("%Y-%m-%d %H:%M")
-        sanitized = " ".join(str(error_msg).split())[:300]
+        sanitized = " ".join(str(error_msg).split())[:1500]
         lines.append(f"{prefix} ({ts}) {sanitized}")
     return "\n".join(lines)
 
