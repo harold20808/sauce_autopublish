@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 try:
@@ -33,6 +34,17 @@ from src.notifier import TelegramNotifier, VideoExecutionReport
 from src.tiktok_publisher import TikTokPublisher
 
 ENABLE_TIKTOK = False
+
+
+@dataclass
+class TikTokManualPackage:
+    """Datos para enviar el copy y el video/enlace listo para publicación manual en TikTok."""
+
+    caption: str
+    video_path: Path | None
+    drive_file_id: str
+    filename: str
+
 
 PLATFORM_SPECS = (
     ("Instagram", "Estado_IG", "IG"),
@@ -185,6 +197,7 @@ def run_autopublish() -> int:
         )
 
         meta_publisher, tiktok_publisher = _build_publishers()
+        tiktok_packages: list[TikTokManualPackage] = []
 
         with tempfile.TemporaryDirectory(prefix="sauce_autopublish_") as tmp_dir:
             tmp_root = Path(tmp_dir)
@@ -344,9 +357,21 @@ def run_autopublish() -> int:
                 print(f"[Sauce] Descargando {video.name} desde Drive...")
                 drive_sheets.download_video(video.file_id, local_video_path)
 
+                want_tiktok_package = (not ENABLE_TIKTOK) and is_pending(row.get("Estado_TikTok"))
+                normalized_ig_path: Path | None = None
+
                 for platform_name, state_col, short_label in pending_platforms:
                     if platform_name == "Instagram":
-                        result = meta_publisher.publish_instagram_reel(local_video_path, caption)
+                        if want_tiktok_package:
+                            result = meta_publisher.publish_instagram_reel(
+                                local_video_path,
+                                caption,
+                                keep_normalized=True,
+                            )
+                        else:
+                            result = meta_publisher.publish_instagram_reel(local_video_path, caption)
+                        if result.normalized_video_path is not None:
+                            normalized_ig_path = result.normalized_video_path
                     elif platform_name == "Facebook":
                         result = meta_publisher.publish_facebook_reel(local_video_path, caption)
                     elif platform_name == "TikTok" and ENABLE_TIKTOK:
@@ -412,21 +437,61 @@ def run_autopublish() -> int:
 
                 video_reports.append(report)
 
-                # Limpiar archivo temporal cuanto antes para ahorrar disco en el runner
-                try:
-                    if local_video_path.exists():
-                        local_video_path.unlink()
-                except OSError:
-                    pass
+                # Limpiar archivos temporales según si se enviará paquete manual para TikTok
+                if want_tiktok_package:
+                    chosen_path: Path | None = None
+                    if normalized_ig_path is not None and normalized_ig_path.exists():
+                        chosen_path = normalized_ig_path
+                        try:
+                            if local_video_path.exists():
+                                local_video_path.unlink()
+                        except OSError:
+                            pass
+                    elif local_video_path.exists():
+                        chosen_path = local_video_path
+                    tiktok_packages.append(
+                        TikTokManualPackage(
+                            caption=caption,
+                            video_path=chosen_path,
+                            drive_file_id=video.file_id,
+                            filename=video.name,
+                        )
+                    )
+                else:
+                    for temp_candidate in (local_video_path, normalized_ig_path):
+                        if temp_candidate is not None:
+                            try:
+                                if temp_candidate.exists():
+                                    temp_candidate.unlink()
+                            except OSError:
+                                pass
 
-        if notifier.is_configured:
-            notifier.send_execution_summary(
-                target_date=target_date,
-                video_reports=video_reports,
-                warnings=warnings,
-                dry_run=dry_run,
-                folder_label=folder_label,
-            )
+            if notifier.is_configured:
+                notifier.send_execution_summary(
+                    target_date=target_date,
+                    video_reports=video_reports,
+                    warnings=warnings,
+                    dry_run=dry_run,
+                    folder_label=folder_label,
+                )
+
+            if not ENABLE_TIKTOK and not dry_run:
+                for pkg in tiktok_packages:
+                    try:
+                        if notifier.is_configured:
+                            drive_url = f"https://drive.google.com/file/d/{pkg.drive_file_id}/view"
+                            notifier.send_tiktok_manual_package(
+                                caption=pkg.caption,
+                                video_path=pkg.video_path,
+                                drive_url=drive_url,
+                            )
+                    finally:
+                        if pkg.video_path is not None:
+                            try:
+                                if pkg.video_path.exists():
+                                    pkg.video_path.unlink()
+                            except OSError:
+                                pass
 
         return 1 if has_errors else 0
 

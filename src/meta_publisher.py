@@ -82,6 +82,7 @@ class PublishResult:
     error: str | None = None
     skipped: bool = False
     note: str | None = None
+    normalized_video_path: Path | None = None
 
 
 class MetaPublishError(Exception):
@@ -766,7 +767,13 @@ class MetaPublisher:
         except MetaPublishError:
             return fallback
 
-    def publish_instagram_reel(self, video_path: Path, caption: str) -> PublishResult:
+    def publish_instagram_reel(
+        self,
+        video_path: Path,
+        caption: str,
+        *,
+        keep_normalized: bool = False,
+    ) -> PublishResult:
         """Sube y publica un Reel en Instagram mediante upload_type=resumable (rupload.facebook.com)."""
         if not self.ig_user_id:
             return PublishResult(
@@ -881,7 +888,13 @@ class MetaPublisher:
                     flush=True,
                 )
                 try:
-                    return self._publish_instagram_reel_via_video_url(normalized_path, caption)
+                    fallback_res = self._publish_instagram_reel_via_video_url(
+                        normalized_path,
+                        caption,
+                    )
+                    if keep_normalized and normalized_path.exists():
+                        fallback_res.normalized_video_path = normalized_path
+                    return fallback_res
                 except Exception as fallback_exc:
                     raise MetaPublishError(
                         f"{primary_error} | Fallback video_url también falló: {fallback_exc}"
@@ -904,15 +917,24 @@ class MetaPublisher:
                 success=True,
                 media_id=media_id,
                 url=permalink or f"ig_media:{media_id}",
+                normalized_video_path=(
+                    normalized_path if keep_normalized and normalized_path.exists() else None
+                ),
             )
         except Exception as exc:
+            kept_path = (
+                normalized_path
+                if keep_normalized and normalized_path is not None and normalized_path.exists()
+                else None
+            )
             return PublishResult(
                 platform="Instagram",
                 success=False,
                 error=str(exc),
+                normalized_video_path=kept_path,
             )
         finally:
-            if normalized_path is not None:
+            if normalized_path is not None and not keep_normalized:
                 try:
                     if normalized_path.exists():
                         normalized_path.unlink()

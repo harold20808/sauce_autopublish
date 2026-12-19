@@ -1275,6 +1275,43 @@ class TestMetaPublisher(unittest.TestCase):
                 "https://tmpfiles.org/dl/777888/reel.mp4",
             )
 
+    def test_publish_instagram_reel_keep_normalized_preserves_temp_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            video_path = Path(tmp) / "EP2 - CLARA - 18 DIC.mp4"
+            video_path.write_bytes(b"0123456789")
+            fake_norm, created_paths = self._make_fake_normalizer(b"norm-data")
+
+            session = MagicMock()
+            session.request.side_effect = [
+                FakeResponse(
+                    200,
+                    {
+                        "id": "ig-cont-keep",
+                        "uri": "https://rupload.facebook.com/ig-api-upload/v22.0/ig-cont-keep",
+                    },
+                ),
+                FakeResponse(200, {"status_code": "FINISHED"}),
+                FakeResponse(200, {"id": "ig-media-keep"}),
+                FakeResponse(200, {"permalink": "https://www.instagram.com/reel/KEEP/"}),
+            ]
+            session.post.return_value = FakeResponse(200, {"success": True})
+
+            pub = MetaPublisher(
+                ig_user_id="17841400000000",
+                ig_access_token="ig-tok",
+                poll_interval=1,
+                session=session,
+            )
+            with patch(
+                "src.meta_publisher.normalize_video_for_instagram",
+                side_effect=fake_norm,
+            ):
+                res = pub.publish_instagram_reel(video_path, "Caption", keep_normalized=True)
+
+            self.assertTrue(res.success)
+            self.assertEqual(res.normalized_video_path, created_paths[0])
+            self.assertTrue(created_paths[0].exists())
+
     def test_publish_facebook_reel_flow(self):
         with tempfile.TemporaryDirectory() as tmp:
             video_path = Path(tmp) / "RELOJ - 8 DIC.mp4"
@@ -2087,14 +2124,25 @@ class TestNotifierAndIntegration(unittest.TestCase):
                 return "PUBLICADOS"
 
         fake_mgr = FakeMgr()
+        created_normalized: list[Path] = []
+
+        def _fake_ig_publish(local_path, caption, *, keep_normalized=False):
+            norm_path = Path(local_path).parent / "EP2 - CLARA - 18 DIC_output_ig.mp4"
+            norm_path.write_bytes(b"normalized-mp4")
+            created_normalized.append(norm_path)
+            return PublishResult(
+                "Instagram",
+                True,
+                url="https://instagram.com/reel/clara",
+                normalized_video_path=norm_path if keep_normalized else None,
+            )
+
         meta_mock = MagicMock()
         meta_mock.ig_user_id = "178"
         meta_mock.ig_access_token = "ig-tok"
         meta_mock.fb_page_id = "999"
         meta_mock.fb_page_access_token = "fb-tok"
-        meta_mock.publish_instagram_reel.return_value = PublishResult(
-            "Instagram", True, url="https://instagram.com/reel/clara"
-        )
+        meta_mock.publish_instagram_reel.side_effect = _fake_ig_publish
         meta_mock.publish_facebook_reel.return_value = PublishResult(
             "Facebook", True, url="https://facebook.com/reel/clara"
         )
@@ -2109,6 +2157,26 @@ class TestNotifierAndIntegration(unittest.TestCase):
             "DRY_RUN": "false",
         }
         sent_reports = []
+        call_order: list[str] = []
+        captured_tiktok_pkg: list[dict] = []
+
+        def _fake_summary(_self, target_date=None, video_reports=None, **_kw):
+            call_order.append("summary")
+            sent_reports.append(video_reports)
+            return True
+
+        def _fake_tiktok_pkg(_self, *, caption, video_path=None, drive_url=None):
+            call_order.append("tiktok_package")
+            captured_tiktok_pkg.append(
+                {
+                    "caption": caption,
+                    "video_path": video_path,
+                    "video_exists_at_send": bool(video_path and video_path.exists()),
+                    "drive_url": drive_url,
+                }
+            )
+            return True
+
         with patch.dict(os.environ, env_vars, clear=False), patch(
             "main.DriveSheetsManager", return_value=fake_mgr
         ), patch(
@@ -2117,7 +2185,12 @@ class TestNotifierAndIntegration(unittest.TestCase):
             TelegramNotifier,
             "send_execution_summary",
             autospec=True,
-            side_effect=lambda _self, target_date=None, video_reports=None, **_kw: sent_reports.append(video_reports) or True,
+            side_effect=_fake_summary,
+        ), patch.object(
+            TelegramNotifier,
+            "send_tiktok_manual_package",
+            autospec=True,
+            side_effect=_fake_tiktok_pkg,
         ):
             rc = main.run_autopublish()
 
@@ -2137,6 +2210,77 @@ class TestNotifierAndIntegration(unittest.TestCase):
         )
         self.assertIn("  ✅ <b>TikTok:</b> Publicación manual", tg_message)
         self.assertNotIn("Omitido (Publicación manual)", tg_message)
+
+        # Se pidió conservar el normalizado y se envió después del reporte principal
+        self.assertTrue(meta_mock.publish_instagram_reel.call_args.kwargs.get("keep_normalized"))
+        self.assertEqual(call_order, ["summary", "tiktok_package"])
+        self.assertEqual(len(captured_tiktok_pkg), 1)
+        self.assertEqual(captured_tiktok_pkg[0]["caption"], "Copy\n\n#sauce")
+        self.assertEqual(captured_tiktok_pkg[0]["video_path"], created_normalized[0])
+        self.assertTrue(captured_tiktok_pkg[0]["video_exists_at_send"])
+        self.assertEqual(
+            captured_tiktok_pkg[0]["drive_url"],
+            "https://drive.google.com/file/d/drive-vid-ep2/view",
+        )
+        self.assertFalse(created_normalized[0].exists())
+
+    def test_telegram_send_tiktok_manual_package_under_50mb_sends_plain_copy_and_video(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            video_path = Path(tmp) / "EP2_output_ig.mp4"
+            video_path.write_bytes(b"small-mp4-bytes")
+
+            session = MagicMock()
+            session.post.return_value = FakeResponse(200, {"ok": True})
+            notifier = TelegramNotifier("bot-tok", "12345", session=session)
+
+            ok = notifier.send_tiktok_manual_package(
+                caption="Texto <literal> & real\n\n#sauce #tiktok",
+                video_path=video_path,
+                drive_url="https://drive.google.com/file/d/abc/view",
+            )
+            self.assertTrue(ok)
+            self.assertEqual(session.post.call_count, 2)
+
+            msg_call = session.post.call_args_list[0]
+            self.assertTrue(msg_call.args[0].endswith("/sendMessage"))
+            self.assertEqual(msg_call.kwargs["json"]["text"], "Texto <literal> & real\n\n#sauce #tiktok")
+            self.assertNotIn("parse_mode", msg_call.kwargs["json"])
+
+            vid_call = session.post.call_args_list[1]
+            self.assertTrue(vid_call.args[0].endswith("/sendVideo"))
+            self.assertEqual(vid_call.kwargs["data"]["chat_id"], "12345")
+            self.assertEqual(vid_call.kwargs["data"]["supports_streaming"], "true")
+            self.assertEqual(vid_call.kwargs["files"]["video"][0], "EP2_output_ig.mp4")
+
+    def test_telegram_send_tiktok_manual_package_50mb_or_more_sends_drive_link(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            video_path = Path(tmp) / "big_video.mp4"
+            video_path.write_bytes(b"1234567890")
+
+            session = MagicMock()
+            session.post.return_value = FakeResponse(200, {"ok": True})
+            notifier = TelegramNotifier("bot-tok", "12345", session=session)
+            drive_url = "https://drive.google.com/file/d/big123/view"
+
+            with patch("src.notifier.TELEGRAM_MAX_VIDEO_BYTES", 10):
+                ok = notifier.send_tiktok_manual_package(
+                    caption="Copy TikTok\n\n#sauce",
+                    video_path=video_path,
+                    drive_url=drive_url,
+                )
+
+            self.assertTrue(ok)
+            self.assertEqual(session.post.call_count, 2)
+            self.assertTrue(session.post.call_args_list[0].args[0].endswith("/sendMessage"))
+            self.assertEqual(
+                session.post.call_args_list[0].kwargs["json"]["text"],
+                "Copy TikTok\n\n#sauce",
+            )
+            self.assertTrue(session.post.call_args_list[1].args[0].endswith("/sendMessage"))
+            self.assertEqual(
+                session.post.call_args_list[1].kwargs["json"]["text"],
+                drive_url,
+            )
 
 
 class TestAuthTikTok(unittest.TestCase):
