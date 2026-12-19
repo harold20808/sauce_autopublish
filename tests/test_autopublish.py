@@ -2165,7 +2165,7 @@ class TestNotifierAndIntegration(unittest.TestCase):
             sent_reports.append(video_reports)
             return True
 
-        def _fake_tiktok_pkg(_self, *, caption, video_path=None, drive_url=None):
+        def _fake_tiktok_pkg(_self, *, caption, video_path=None, drive_url=None, scheduled_date=None):
             call_order.append("tiktok_package")
             captured_tiktok_pkg.append(
                 {
@@ -2173,6 +2173,7 @@ class TestNotifierAndIntegration(unittest.TestCase):
                     "video_path": video_path,
                     "video_exists_at_send": bool(video_path and video_path.exists()),
                     "drive_url": drive_url,
+                    "scheduled_date": scheduled_date,
                 }
             )
             return True
@@ -2222,6 +2223,7 @@ class TestNotifierAndIntegration(unittest.TestCase):
             captured_tiktok_pkg[0]["drive_url"],
             "https://drive.google.com/file/d/drive-vid-ep2/view",
         )
+        self.assertEqual(captured_tiktok_pkg[0]["scheduled_date"], "2026-12-18")
         self.assertFalse(created_normalized[0].exists())
 
     def test_telegram_send_tiktok_manual_package_under_50mb_sends_plain_copy_and_video(self):
@@ -2237,6 +2239,7 @@ class TestNotifierAndIntegration(unittest.TestCase):
                 caption="Texto <literal> & real\n\n#sauce #tiktok",
                 video_path=video_path,
                 drive_url="https://drive.google.com/file/d/abc/view",
+                scheduled_date="2026-12-18",
             )
             self.assertTrue(ok)
             self.assertEqual(session.post.call_count, 2)
@@ -2245,11 +2248,25 @@ class TestNotifierAndIntegration(unittest.TestCase):
             self.assertTrue(msg_call.args[0].endswith("/sendMessage"))
             self.assertEqual(msg_call.kwargs["json"]["text"], "Texto <literal> & real\n\n#sauce #tiktok")
             self.assertNotIn("parse_mode", msg_call.kwargs["json"])
+            self.assertNotIn("reply_markup", msg_call.kwargs["json"])
 
             vid_call = session.post.call_args_list[1]
             self.assertTrue(vid_call.args[0].endswith("/sendVideo"))
             self.assertEqual(vid_call.kwargs["data"]["chat_id"], "12345")
             self.assertEqual(vid_call.kwargs["data"]["supports_streaming"], "true")
+            self.assertEqual(
+                json.loads(vid_call.kwargs["data"]["reply_markup"]),
+                {
+                    "inline_keyboard": [
+                        [
+                            {
+                                "text": "✅ Subido a TikTok",
+                                "callback_data": "tt_done:2026-12-18",
+                            }
+                        ]
+                    ]
+                },
+            )
             self.assertEqual(vid_call.kwargs["files"]["video"][0], "EP2_output_ig.mp4")
 
     def test_telegram_send_tiktok_manual_package_50mb_or_more_sends_drive_link(self):
@@ -2267,6 +2284,7 @@ class TestNotifierAndIntegration(unittest.TestCase):
                     caption="Copy TikTok\n\n#sauce",
                     video_path=video_path,
                     drive_url=drive_url,
+                    scheduled_date="2026-12-18",
                 )
 
             self.assertTrue(ok)
@@ -2276,10 +2294,24 @@ class TestNotifierAndIntegration(unittest.TestCase):
                 session.post.call_args_list[0].kwargs["json"]["text"],
                 "Copy TikTok\n\n#sauce",
             )
+            self.assertNotIn("reply_markup", session.post.call_args_list[0].kwargs["json"])
             self.assertTrue(session.post.call_args_list[1].args[0].endswith("/sendMessage"))
             self.assertEqual(
                 session.post.call_args_list[1].kwargs["json"]["text"],
                 drive_url,
+            )
+            self.assertEqual(
+                session.post.call_args_list[1].kwargs["json"]["reply_markup"],
+                {
+                    "inline_keyboard": [
+                        [
+                            {
+                                "text": "✅ Subido a TikTok",
+                                "callback_data": "tt_done:2026-12-18",
+                            }
+                        ]
+                    ]
+                },
             )
 
 

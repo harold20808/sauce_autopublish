@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import html
+import json
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
+from typing import Any
 
 import requests
 
@@ -152,17 +154,24 @@ class TelegramNotifier:
             print(f"[Telegram] No se pudo enviar la notificación: {safe_err}")
             return False
 
-    def send_plain_text(self, text: str) -> bool:
+    def send_plain_text(
+        self,
+        text: str,
+        *,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> bool:
         """Envía texto plano literal (sin parse_mode) para copiar y pegar sin alterar el contenido."""
         if not self.is_configured:
             return False
 
         endpoint = f"{TELEGRAM_API_BASE}/bot{self.bot_token}/sendMessage"
-        payload = {
+        payload: dict[str, Any] = {
             "chat_id": self.chat_id,
             "text": text[:TELEGRAM_MAX_LEN],
             "disable_web_page_preview": True,
         }
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
         try:
             response = self.session.post(endpoint, json=payload, timeout=30)
             if response.status_code >= 400:
@@ -181,7 +190,13 @@ class TelegramNotifier:
             print(f"[Telegram] No se pudo enviar el texto plano: {safe_err}")
             return False
 
-    def send_video(self, video_path: Path, *, supports_streaming: bool = True) -> bool:
+    def send_video(
+        self,
+        video_path: Path,
+        *,
+        supports_streaming: bool = True,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> bool:
         """Envía un archivo de video .mp4 al chat mediante sendVideo."""
         if not self.is_configured:
             return False
@@ -191,6 +206,8 @@ class TelegramNotifier:
             "chat_id": self.chat_id,
             "supports_streaming": "true" if supports_streaming else "false",
         }
+        if reply_markup is not None:
+            data_fields["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
         try:
             with video_path.open("rb") as fh:
                 response = self.session.post(
@@ -221,8 +238,9 @@ class TelegramNotifier:
         caption: str,
         video_path: Path | None = None,
         drive_url: str | None = None,
+        scheduled_date: str | None = None,
     ) -> bool:
-        """Envía el copy limpio para copiar/pegar y el video (<50 MB) o enlace de Drive."""
+        """Envía el copy limpio para copiar/pegar y el video (<50 MB) o enlace de Drive con botón inline."""
         if not self.is_configured:
             return False
 
@@ -230,6 +248,22 @@ class TelegramNotifier:
         clean_caption = (caption or "").strip()
         if clean_caption:
             ok = self.send_plain_text(clean_caption) and ok
+
+        clean_date = (scheduled_date or "").strip()
+        reply_markup: dict[str, Any] | None = (
+            {
+                "inline_keyboard": [
+                    [
+                        {
+                            "text": "✅ Subido a TikTok",
+                            "callback_data": f"tt_done:{clean_date}",
+                        }
+                    ]
+                ]
+            }
+            if clean_date
+            else None
+        )
 
         clean_drive_url = (drive_url or "").strip()
         can_send_video = False
@@ -242,12 +276,12 @@ class TelegramNotifier:
                 can_send_video = False
 
         if can_send_video and video_path is not None:
-            video_sent = self.send_video(video_path)
+            video_sent = self.send_video(video_path, reply_markup=reply_markup)
             if not video_sent and clean_drive_url:
-                video_sent = self.send_plain_text(clean_drive_url)
+                video_sent = self.send_plain_text(clean_drive_url, reply_markup=reply_markup)
             ok = video_sent and ok
         elif clean_drive_url:
-            ok = self.send_plain_text(clean_drive_url) and ok
+            ok = self.send_plain_text(clean_drive_url, reply_markup=reply_markup) and ok
 
         return ok
 

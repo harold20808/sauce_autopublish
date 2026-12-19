@@ -44,6 +44,7 @@ class TikTokManualPackage:
     video_path: Path | None
     drive_file_id: str
     filename: str
+    scheduled_date: str
 
 
 PLATFORM_SPECS = (
@@ -455,6 +456,7 @@ def run_autopublish() -> int:
                             video_path=chosen_path,
                             drive_file_id=video.file_id,
                             filename=video.name,
+                            scheduled_date=(row_date or target_date).isoformat(),
                         )
                     )
                 else:
@@ -484,6 +486,7 @@ def run_autopublish() -> int:
                                 caption=pkg.caption,
                                 video_path=pkg.video_path,
                                 drive_url=drive_url,
+                                scheduled_date=pkg.scheduled_date,
                             )
                     finally:
                         if pkg.video_path is not None:
