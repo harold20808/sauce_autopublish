@@ -79,7 +79,14 @@ class TelegramNotifier:
 
                 for res in report.results:
                     plat = html.escape(res.platform)
-                    if res.skipped:
+                    if (
+                        res.skipped
+                        and res.platform == "TikTok"
+                        and (res.note or "").strip()
+                        in {"Publicación manual", "Deshabilitado (ENABLE_TIKTOK=False)"}
+                    ):
+                        lines.append(f"  ✅ <b>{plat}:</b> Publicación manual")
+                    elif res.skipped:
                         reason = html.escape(res.note or "Ya publicado / No pendiente")
                         lines.append(f"  ⏭️ <b>{plat}:</b> Omitido ({reason})")
                     elif res.success:

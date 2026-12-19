@@ -2130,7 +2130,13 @@ class TestNotifierAndIntegration(unittest.TestCase):
         self.assertEqual(sent_reports[0][0].moved_to_folder, "PUBLICADOS")
         results_by_plat = {r.platform: r for r in sent_reports[0][0].results}
         self.assertTrue(results_by_plat["TikTok"].skipped)
-        self.assertIn("ENABLE_TIKTOK=False", results_by_plat["TikTok"].note or "")
+        self.assertEqual(results_by_plat["TikTok"].note, "Publicación manual")
+        tg_message = TelegramNotifier().format_execution_summary(
+            target_date=date(2026, 12, 18),
+            video_reports=sent_reports[0],
+        )
+        self.assertIn("  ✅ <b>TikTok:</b> Publicación manual", tg_message)
+        self.assertNotIn("Omitido (Publicación manual)", tg_message)
 
 
 class TestAuthTikTok(unittest.TestCase):

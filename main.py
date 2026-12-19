@@ -256,7 +256,7 @@ def run_autopublish() -> int:
                                 platform=platform_name,
                                 success=True,
                                 skipped=True,
-                                note="Deshabilitado (ENABLE_TIKTOK=False)",
+                                note="Publicación manual",
                             )
                         )
                         print(
