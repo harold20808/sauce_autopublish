@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -59,6 +62,112 @@ class PublishResult:
 
 class MetaPublishError(Exception):
     """Error controlado durante una llamada o subida a Meta Graph API."""
+
+
+def normalize_video_for_instagram(
+    input_path: Path,
+    output_path: Path | None = None,
+) -> Path:
+    """Convierte un video con ffmpeg a un MP4 compatible con Instagram Reels."""
+    if not input_path.exists() or input_path.stat().st_size <= 0:
+        raise MetaPublishError(f"El archivo de video no existe o está vacío: {input_path}")
+
+    created_temp = False
+    if output_path is None:
+        fd, temp_name = tempfile.mkstemp(
+            prefix=f"{input_path.stem}_",
+            suffix="_output_ig.mp4",
+            dir=str(input_path.parent),
+        )
+        os.close(fd)
+        output_path = Path(temp_name)
+        created_temp = True
+
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(input_path),
+        "-c:v",
+        "libx264",
+        "-profile:v",
+        "high",
+        "-level",
+        "4.1",
+        "-pix_fmt",
+        "yuv420p",
+        "-vf",
+        "scale='min(1080,iw)':-2",
+        "-r",
+        "30",
+        "-b:v",
+        "5M",
+        "-maxrate",
+        "6M",
+        "-bufsize",
+        "10M",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        "-movflags",
+        "+faststart",
+        str(output_path),
+    ]
+
+    def _cleanup_output() -> None:
+        try:
+            if output_path is not None and output_path.exists():
+                output_path.unlink()
+        except OSError:
+            pass
+
+    original_size = input_path.stat().st_size
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=600,
+        )
+    except FileNotFoundError as exc:
+        if created_temp:
+            _cleanup_output()
+        raise MetaPublishError(
+            "No se encontró ffmpeg en el sistema para normalizar el video de Instagram."
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        _cleanup_output()
+        raise MetaPublishError(
+            f"Tiempo de espera agotado ejecutando ffmpeg para {input_path.name}."
+        ) from exc
+
+    if proc.returncode != 0:
+        _cleanup_output()
+        stderr_tail = (proc.stderr or "").strip()[-1000:]
+        raise MetaPublishError(
+            f"ffmpeg falló (code={proc.returncode}) normalizando {input_path.name}: {stderr_tail}"
+        )
+
+    if not output_path.exists() or output_path.stat().st_size <= 0:
+        _cleanup_output()
+        raise MetaPublishError(
+            f"ffmpeg no generó un archivo válido de salida para Instagram: {output_path}"
+        )
+
+    normalized_size = output_path.stat().st_size
+    print(
+        f"[Meta][Instagram] Video normalizado con ffmpeg: {input_path.name} "
+        f"({original_size / (1024 * 1024):.2f} MB, {original_size} bytes) -> "
+        f"{output_path.name} ({normalized_size / (1024 * 1024):.2f} MB, {normalized_size} bytes)",
+        flush=True,
+    )
+    return output_path
 
 
 def _parse_json_safe(response: requests.Response) -> Any | None:
@@ -339,7 +448,6 @@ class MetaPublisher:
             "Authorization": f"OAuth {access_token}",
             "offset": "0",
             "file_size": str(file_size),
-            "Content-Length": str(file_size),
             "Content-Type": content_type,
         }
         try:
@@ -515,7 +623,10 @@ class MetaPublisher:
                 error="Falta configurar META_ACCESS_TOKEN o IG_ACCESS_TOKEN.",
             )
 
+        normalized_path: Path | None = None
         try:
+            normalized_path = normalize_video_for_instagram(video_path)
+
             init_data = self._request_json(
                 "POST",
                 self._graph_url(f"{self.ig_user_id}/media"),
@@ -538,10 +649,10 @@ class MetaPublisher:
             if not upload_uri:
                 upload_uri = f"{META_RUPLOAD_IG_BASE}/{self.api_version}/{container_id}"
 
-            file_size = video_path.stat().st_size if video_path.exists() else 0
+            file_size = normalized_path.stat().st_size if normalized_path.exists() else 0
             print(
                 f"[Meta][Instagram] Resumable upload iniciado: container_id={container_id}, "
-                f"archivo={video_path.name}, file_size={file_size} bytes, "
+                f"archivo={normalized_path.name}, file_size={file_size} bytes, "
                 f"upload_uri={_sanitize_url(upload_uri, self._tokens_tuple())}",
                 flush=True,
             )
@@ -549,11 +660,11 @@ class MetaPublisher:
             try:
                 self._upload_binary_to_rupload(
                     upload_uri,
-                    video_path,
+                    normalized_path,
                     self.ig_access_token,
                     platform="Instagram",
                     step="ig_rupload_binary",
-                    content_type="video/mp4",
+                    content_type="application/octet-stream",
                 )
             except MetaPublishError as exc:
                 diagnostic = self._fetch_ig_container_status_diagnostic(
@@ -590,6 +701,13 @@ class MetaPublisher:
                 success=False,
                 error=str(exc),
             )
+        finally:
+            if normalized_path is not None:
+                try:
+                    if normalized_path.exists():
+                        normalized_path.unlink()
+                except OSError:
+                    pass
 
     def publish_facebook_reel(self, video_path: Path, description: str) -> PublishResult:
         """Publica un Reel en la Página de Facebook usando el flujo start -> upload -> finish."""

@@ -32,11 +32,22 @@ from src.meta_publisher import MetaPublisher, PublishResult
 from src.notifier import TelegramNotifier, VideoExecutionReport
 from src.tiktok_publisher import TikTokPublisher
 
+ENABLE_TIKTOK = False
+
 PLATFORM_SPECS = (
     ("Instagram", "Estado_IG", "IG"),
     ("Facebook", "Estado_FB", "FB"),
     ("TikTok", "Estado_TikTok", "TikTok"),
 )
+
+
+def _active_state_columns() -> tuple[str, ...]:
+    """Devuelve las columnas de estado de las plataformas activas."""
+    return tuple(
+        state_col
+        for platform_name, state_col, _ in PLATFORM_SPECS
+        if platform_name != "TikTok" or ENABLE_TIKTOK
+    )
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
@@ -239,6 +250,20 @@ def run_autopublish() -> int:
 
                 pending_platforms: list[tuple[str, str, str]] = []
                 for platform_name, state_col, short_label in PLATFORM_SPECS:
+                    if platform_name == "TikTok" and not ENABLE_TIKTOK:
+                        report.results.append(
+                            PublishResult(
+                                platform=platform_name,
+                                success=True,
+                                skipped=True,
+                                note="Deshabilitado (ENABLE_TIKTOK=False)",
+                            )
+                        )
+                        print(
+                            f"[Sauce] {video.name} -> {platform_name}: Omitido "
+                            "(ENABLE_TIKTOK=False)."
+                        )
+                        continue
                     current_state = row.get(state_col)
                     if not is_pending(current_state):
                         status_label = current_state or "vacío"
@@ -267,7 +292,11 @@ def run_autopublish() -> int:
                         pending_platforms.append((platform_name, state_col, short_label))
 
                 if not pending_platforms:
-                    if is_row_fully_published(row, available_headers=sheet_ctx.headers):
+                    if is_row_fully_published(
+                    row,
+                    state_columns=_active_state_columns(),
+                    available_headers=sheet_ctx.headers,
+                ):
                         if dry_run:
                             print(
                                 f"[Sauce] DRY_RUN {video.name}: Publicado en todas las redes activas; "
@@ -320,7 +349,7 @@ def run_autopublish() -> int:
                         result = meta_publisher.publish_instagram_reel(local_video_path, caption)
                     elif platform_name == "Facebook":
                         result = meta_publisher.publish_facebook_reel(local_video_path, caption)
-                    elif platform_name == "TikTok":
+                    elif platform_name == "TikTok" and ENABLE_TIKTOK:
                         result = tiktok_publisher.publish_video(local_video_path, caption)
                     else:
                         continue
@@ -368,7 +397,11 @@ def run_autopublish() -> int:
                             f"[Sauce] {video.name} -> {platform_name}: ERROR - {result.error}"
                         )
 
-                if is_row_fully_published(row, available_headers=sheet_ctx.headers):
+                if is_row_fully_published(
+                    row,
+                    state_columns=_active_state_columns(),
+                    available_headers=sheet_ctx.headers,
+                ):
                     _archive_published_video(
                         drive_sheets=drive_sheets,
                         video=video,

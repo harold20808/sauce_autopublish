@@ -109,7 +109,12 @@ from src.drive_sheets import (  # noqa: E402
     subfolder_matches_month,
     update_error_notes,
 )
-from src.meta_publisher import MetaPublisher, PublishResult  # noqa: E402
+from src.meta_publisher import (  # noqa: E402
+    MetaPublishError,
+    MetaPublisher,
+    PublishResult,
+    normalize_video_for_instagram,
+)
 from src.notifier import TelegramNotifier, VideoExecutionReport  # noqa: E402
 from src.tiktok_publisher import (  # noqa: E402
     TikTokPublisher,
@@ -678,10 +683,99 @@ class TestDriveSheetsManager(unittest.TestCase):
 
 
 class TestMetaPublisher(unittest.TestCase):
+    def _make_fake_normalizer(self, content: bytes = b"normalized-bytes"):
+        created_paths: list[Path] = []
+
+        def _fake_normalize(input_path: Path, output_path: Path | None = None) -> Path:
+            out = output_path or (input_path.parent / f"{input_path.stem}_output_ig.mp4")
+            out.write_bytes(content)
+            created_paths.append(out)
+            return out
+
+        return _fake_normalize, created_paths
+
+    def test_normalize_video_for_instagram_builds_exact_ffmpeg_command_and_handles_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            input_path = Path(tmp) / "EP2 - CLARA - 18 DIC.mp4"
+            input_path.write_bytes(b"original-video-data")
+            explicit_out = Path(tmp) / "output_ig.mp4"
+
+            captured_cmds: list[list[str]] = []
+
+            def _fake_run_ok(cmd, capture_output, text, check, timeout):
+                captured_cmds.append(cmd)
+                Path(cmd[-1]).write_bytes(b"normalized-mp4-data")
+                res = MagicMock()
+                res.returncode = 0
+                res.stderr = ""
+                return res
+
+            with patch("src.meta_publisher.subprocess.run", side_effect=_fake_run_ok):
+                out_path = normalize_video_for_instagram(input_path, explicit_out)
+
+            self.assertEqual(out_path, explicit_out)
+            self.assertTrue(out_path.exists())
+            self.assertEqual(
+                captured_cmds[0],
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-i",
+                    str(input_path),
+                    "-c:v",
+                    "libx264",
+                    "-profile:v",
+                    "high",
+                    "-level",
+                    "4.1",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-vf",
+                    "scale='min(1080,iw)':-2",
+                    "-r",
+                    "30",
+                    "-b:v",
+                    "5M",
+                    "-maxrate",
+                    "6M",
+                    "-bufsize",
+                    "10M",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "128k",
+                    "-ar",
+                    "48000",
+                    "-ac",
+                    "2",
+                    "-movflags",
+                    "+faststart",
+                    str(explicit_out),
+                ],
+            )
+
+            # Si ffmpeg falla, borra el temporal creado y lanza MetaPublishError
+            def _fake_run_fail(cmd, capture_output, text, check, timeout):
+                Path(cmd[-1]).write_bytes(b"partial")
+                res = MagicMock()
+                res.returncode = 1
+                res.stderr = "Invalid data found when processing input"
+                return res
+
+            with patch("src.meta_publisher.subprocess.run", side_effect=_fake_run_fail):
+                with self.assertRaises(MetaPublishError) as ctx:
+                    normalize_video_for_instagram(input_path)
+
+            self.assertIn("ffmpeg falló", str(ctx.exception))
+            self.assertIn("Invalid data found", str(ctx.exception))
+            remaining_outputs = list(Path(tmp).glob("*_output_ig.mp4"))
+            self.assertEqual(remaining_outputs, [])
+
     def test_publish_instagram_reel_flow(self):
         with tempfile.TemporaryDirectory() as tmp:
             video_path = Path(tmp) / "RELOJ - 8 DIC.mp4"
             video_path.write_bytes(b"0123456789")
+            fake_norm, created_paths = self._make_fake_normalizer(b"0123456789")
 
             session = MagicMock()
             session.request.side_effect = [
@@ -707,11 +801,17 @@ class TestMetaPublisher(unittest.TestCase):
                 poll_interval=1,
                 session=session,
             )
-            with patch("src.meta_publisher.time.sleep", return_value=None):
+            with patch(
+                "src.meta_publisher.normalize_video_for_instagram",
+                side_effect=fake_norm,
+            ) as norm_mock, patch("src.meta_publisher.time.sleep", return_value=None):
                 res = pub.publish_instagram_reel(video_path, "Hola mundo #sauce")
 
             self.assertTrue(res.success)
             self.assertEqual(res.url, "https://www.instagram.com/reel/ABC/")
+            norm_mock.assert_called_once_with(video_path)
+            self.assertEqual(len(created_paths), 1)
+            self.assertFalse(created_paths[0].exists())
 
             init_call = session.request.call_args_list[0]
             self.assertEqual(init_call.kwargs["data"]["upload_type"], "resumable")
@@ -723,16 +823,21 @@ class TestMetaPublisher(unittest.TestCase):
                 rupload_call.args[0],
                 "https://rupload.facebook.com/ig-api-upload/v22.0/ig-container-1",
             )
-            self.assertEqual(rupload_call.kwargs["headers"]["Authorization"], "OAuth ig-tok")
-            self.assertEqual(rupload_call.kwargs["headers"]["offset"], "0")
-            self.assertEqual(rupload_call.kwargs["headers"]["file_size"], "10")
-            self.assertEqual(rupload_call.kwargs["headers"]["Content-Length"], "10")
-            self.assertEqual(rupload_call.kwargs["headers"]["Content-Type"], "video/mp4")
+            self.assertEqual(
+                rupload_call.kwargs["headers"],
+                {
+                    "Authorization": "OAuth ig-tok",
+                    "offset": "0",
+                    "file_size": "10",
+                    "Content-Type": "application/octet-stream",
+                },
+            )
 
     def test_publish_instagram_reel_fallback_rupload_uri(self):
         with tempfile.TemporaryDirectory() as tmp:
             video_path = Path(tmp) / "fallback.mp4"
             video_path.write_bytes(b"12345")
+            fake_norm, created_paths = self._make_fake_normalizer(b"12345")
 
             session = MagicMock()
             session.request.side_effect = [
@@ -750,16 +855,28 @@ class TestMetaPublisher(unittest.TestCase):
                 poll_interval=1,
                 session=session,
             )
-            res = pub.publish_instagram_reel(video_path, "Fallback URI")
+            with patch(
+                "src.meta_publisher.normalize_video_for_instagram",
+                side_effect=fake_norm,
+            ):
+                res = pub.publish_instagram_reel(video_path, "Fallback URI")
 
             self.assertTrue(res.success)
+            self.assertFalse(created_paths[0].exists())
             rupload_call = session.post.call_args
             self.assertEqual(
                 rupload_call.args[0],
                 "https://rupload.facebook.com/ig-api-upload/v22.0/ig-container-only-id",
             )
-            self.assertEqual(rupload_call.kwargs["headers"]["Content-Type"], "video/mp4")
-            self.assertEqual(rupload_call.kwargs["headers"]["Content-Length"], "5")
+            self.assertEqual(
+                rupload_call.kwargs["headers"],
+                {
+                    "Authorization": "OAuth ig-tok-fallback",
+                    "offset": "0",
+                    "file_size": "5",
+                    "Content-Type": "application/octet-stream",
+                },
+            )
 
     def test_publish_instagram_reel_logs_full_error_response_with_subcode_and_user_msg(self):
         import contextlib
@@ -768,6 +885,7 @@ class TestMetaPublisher(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             video_path = Path(tmp) / "bad_codec.mp4"
             video_path.write_bytes(b"abcdef")
+            fake_norm, created_paths = self._make_fake_normalizer(b"abcdef")
             log_file = Path(tmp) / "logs" / "meta_ig.log"
             secret_tok = "IG_SUPER_SECRET_TOKEN_123"
             error_payload = {
@@ -793,10 +911,14 @@ class TestMetaPublisher(unittest.TestCase):
                 error_log_path=log_file,
             )
             stdout_buf = io.StringIO()
-            with contextlib.redirect_stdout(stdout_buf):
+            with patch(
+                "src.meta_publisher.normalize_video_for_instagram",
+                side_effect=fake_norm,
+            ), contextlib.redirect_stdout(stdout_buf):
                 res = pub.publish_instagram_reel(video_path, "Caption de prueba")
 
             self.assertFalse(res.success)
+            self.assertFalse(created_paths[0].exists())
             self.assertIsNotNone(res.error)
             self.assertIn("error_subcode=2207052", res.error or "")
             self.assertIn("El archivo debe usar códec H.264 y audio AAC.", res.error or "")
@@ -827,6 +949,7 @@ class TestMetaPublisher(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             video_path = Path(tmp) / "rupload_fail.mp4"
             video_path.write_bytes(b"0123456789")
+            fake_norm, created_paths = self._make_fake_normalizer(b"0123456789")
             log_file = Path(tmp) / "meta_rupload.log"
 
             rupload_error_payload = {
@@ -863,10 +986,24 @@ class TestMetaPublisher(unittest.TestCase):
                 error_log_path=log_file,
             )
             stdout_buf = io.StringIO()
-            with contextlib.redirect_stdout(stdout_buf):
+            with patch(
+                "src.meta_publisher.normalize_video_for_instagram",
+                side_effect=fake_norm,
+            ), contextlib.redirect_stdout(stdout_buf):
                 res = pub.publish_instagram_reel(video_path, "Prueba rupload")
 
             self.assertFalse(res.success)
+            self.assertFalse(created_paths[0].exists())
+            rupload_call = session.post.call_args
+            self.assertEqual(
+                rupload_call.kwargs["headers"],
+                {
+                    "Authorization": "OAuth ig-tok-secret",
+                    "offset": "0",
+                    "file_size": "10",
+                    "Content-Type": "application/octet-stream",
+                },
+            )
             self.assertIn("ProcessingFailedError", res.error or "")
             self.assertIn("Request processing failed", res.error or "")
             self.assertIn(rupload_raw, res.error or "")
@@ -949,10 +1086,14 @@ class TestMetaPublisher(unittest.TestCase):
 
             fb_rupload_call = session.post.call_args
             self.assertEqual(
-                fb_rupload_call.kwargs["headers"]["Content-Type"],
-                "application/octet-stream",
+                fb_rupload_call.kwargs["headers"],
+                {
+                    "Authorization": "OAuth fb-tok",
+                    "offset": "0",
+                    "file_size": "10",
+                    "Content-Type": "application/octet-stream",
+                },
             )
-            self.assertEqual(fb_rupload_call.kwargs["headers"]["Content-Length"], "10")
 
             finish_call = session.request.call_args_list[1]
             self.assertEqual(finish_call.kwargs["data"]["upload_phase"], "finish")
@@ -1217,6 +1358,8 @@ class TestNotifierAndIntegration(unittest.TestCase):
             }
 
             with patch.dict(os.environ, env_vars, clear=False), patch(
+                "main.ENABLE_TIKTOK", True
+            ), patch(
                 "main.DriveSheetsManager", return_value=fake_mgr
             ), patch(
                 "main._build_publishers", return_value=(meta_mock, tiktok_mock)
@@ -1332,6 +1475,8 @@ class TestNotifierAndIntegration(unittest.TestCase):
         }
 
         with patch.dict(os.environ, env_vars, clear=False), patch(
+            "main.ENABLE_TIKTOK", True
+        ), patch(
             "main.DriveSheetsManager", return_value=fake_mgr
         ), patch.object(
             MetaPublisher, "publish_instagram_reel"
@@ -1478,6 +1623,8 @@ class TestNotifierAndIntegration(unittest.TestCase):
         }
 
         with patch.dict(os.environ, env_vars, clear=False), patch(
+            "main.ENABLE_TIKTOK", True
+        ), patch(
             "main.DriveSheetsManager", return_value=mgr
         ), patch.object(
             mgr, "get_or_create_control_sheet", return_value=ctx
@@ -1646,6 +1793,123 @@ class TestNotifierAndIntegration(unittest.TestCase):
             self.assertTrue(
                 any("PUBLICADOS" in note for note in sent_err_reports[0][0].notes)
             )
+
+    def test_run_autopublish_tiktok_disabled_by_default_succeeds_and_archives_with_ig_fb(self):
+        """Con ENABLE_TIKTOK=False, omite TikTok, termina en 0 y archiva cuando IG y FB publican."""
+        from src.drive_sheets import ControlSheetContext, SheetRow
+
+        self.assertFalse(main.ENABLE_TIKTOK)
+
+        class FakeMgr:
+            def __init__(self):
+                self.sauce_sheet_id = "sheet-1"
+                self.sauce_videos_folder_id = "videos-1"
+                self.ctx = ControlSheetContext("sheet-1", "Control_Sauce", list(SHEET_HEADERS))
+                self.moved_calls = []
+                self.row = SheetRow(
+                    row_number=2,
+                    values={
+                        "Fecha_Programada": "2026-12-18",
+                        "Titulo": "CLARA",
+                        "Archivo_MP4": "EP2 - CLARA - 18 DIC.mp4",
+                        "Copy_Descripcion": "Copy",
+                        "Hashtags": "#sauce",
+                        "Tema_Pilar": "Reflexión",
+                        "Tipo_Gancho": "Gancho",
+                        "Estado_IG": "Pendiente",
+                        "Estado_FB": "Pendiente",
+                        "Estado_TikTok": "Pendiente",
+                        "URL_Publicacion": "",
+                        "Notas_Error": "",
+                    },
+                )
+
+            def get_sauce_folder_id(self):
+                return "sauce-id"
+
+            def get_videos_folder_id(self, sauce_folder_id=None):
+                return self.sauce_videos_folder_id
+
+            def get_folder_display_name(self, folder_id):
+                return "Sauce"
+
+            def get_or_create_control_sheet(self, sauce_folder_id=None):
+                return self.ctx
+
+            def read_sheet_rows(self, ctx):
+                return [self.row]
+
+            def find_videos_for_date(self, target_date, sauce_folder_id=None):
+                return [
+                    DriveVideoFile(
+                        file_id="drive-vid-ep2",
+                        name="EP2 - CLARA - 18 DIC.mp4",
+                        title="CLARA",
+                        day=18,
+                        month_short="DIC",
+                    )
+                ]
+
+            def find_matching_row(self, rows, video, target_date, total_videos_today=1):
+                return self.row
+
+            def download_video(self, file_id, destination_path):
+                p = Path(destination_path)
+                p.write_bytes(b"mp4-content")
+                return p
+
+            def update_row_fields(self, ctx, row, updates):
+                row.values.update(updates)
+
+            def move_video_to_published_folder(self, file_id, videos_folder_id=None, sauce_folder_id=None):
+                self.moved_calls.append(file_id)
+                return "PUBLICADOS"
+
+        fake_mgr = FakeMgr()
+        meta_mock = MagicMock()
+        meta_mock.ig_user_id = "178"
+        meta_mock.ig_access_token = "ig-tok"
+        meta_mock.fb_page_id = "999"
+        meta_mock.fb_page_access_token = "fb-tok"
+        meta_mock.publish_instagram_reel.return_value = PublishResult(
+            "Instagram", True, url="https://instagram.com/reel/clara"
+        )
+        meta_mock.publish_facebook_reel.return_value = PublishResult(
+            "Facebook", True, url="https://facebook.com/reel/clara"
+        )
+        tiktok_mock = MagicMock()
+
+        env_vars = {
+            "LYRA_ROOT_FOLDER_ID": "lyra-id",
+            "GOOGLE_CREDENTIALS_JSON": "{}",
+            "TARGET_DATE": "2026-12-18",
+            "TELEGRAM_BOT_TOKEN": "tg-tok",
+            "TELEGRAM_CHAT_ID": "tg-chat",
+            "DRY_RUN": "false",
+        }
+        sent_reports = []
+        with patch.dict(os.environ, env_vars, clear=False), patch(
+            "main.DriveSheetsManager", return_value=fake_mgr
+        ), patch(
+            "main._build_publishers", return_value=(meta_mock, tiktok_mock)
+        ), patch.object(
+            TelegramNotifier,
+            "send_execution_summary",
+            autospec=True,
+            side_effect=lambda _self, target_date=None, video_reports=None, **_kw: sent_reports.append(video_reports) or True,
+        ):
+            rc = main.run_autopublish()
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(fake_mgr.row.values["Estado_IG"], "Publicado")
+        self.assertEqual(fake_mgr.row.values["Estado_FB"], "Publicado")
+        self.assertEqual(fake_mgr.row.values["Estado_TikTok"], "Pendiente")
+        tiktok_mock.publish_video.assert_not_called()
+        self.assertEqual(fake_mgr.moved_calls, ["drive-vid-ep2"])
+        self.assertEqual(sent_reports[0][0].moved_to_folder, "PUBLICADOS")
+        results_by_plat = {r.platform: r for r in sent_reports[0][0].results}
+        self.assertTrue(results_by_plat["TikTok"].skipped)
+        self.assertIn("ENABLE_TIKTOK=False", results_by_plat["TikTok"].note or "")
 
 
 class TestAuthTikTok(unittest.TestCase):
